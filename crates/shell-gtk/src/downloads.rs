@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use directories::UserDirs;
 use gtk4::glib;
@@ -10,6 +11,7 @@ use libadwaita as adw;
 const MAX_FILENAME_BYTES: usize = 180;
 const FALLBACK_FILENAME: &str = "download";
 const MAX_UNIQUE_ATTEMPTS: u32 = 10_000;
+const STATS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Manages browser file downloads via WebKitGTK's default [`webkit6::NetworkSession`]
 /// and exposes a compact header bar [`gtk4::MenuButton`] with a progress popover.
@@ -313,6 +315,106 @@ fn resolve_downloads_dir() -> PathBuf {
     preferred
 }
 
+/// Formats a byte count into a compact human-readable string (e.g. `14.2 MB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats remaining seconds into a compact ETA string (e.g. `6s`, `2m 14s`, `1h 05m`).
+pub fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem:02}s")
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        format!("{hours}h {mins:02}m")
+    }
+}
+
+/// Builds a compact single-line download status string showing size, speed, and ETA.
+pub fn format_download_status(received: u64, total: Option<u64>, bytes_per_sec: f64) -> String {
+    let size_part = match total.filter(|&t| t > 0) {
+        Some(t) => format!("{} / {}", format_bytes(received), format_bytes(t)),
+        None => format_bytes(received),
+    };
+
+    if !bytes_per_sec.is_finite() || bytes_per_sec < 1.0 {
+        return size_part;
+    }
+
+    let speed_part = format!("{}/s", format_bytes(bytes_per_sec as u64));
+
+    if let Some(t) = total.filter(|&t| t > received) {
+        let remaining_secs = ((t - received) as f64 / bytes_per_sec).ceil().max(1.0) as u64;
+        format!(
+            "{size_part} · {speed_part} · {} left",
+            format_eta(remaining_secs)
+        )
+    } else {
+        format!("{size_part} · {speed_part}")
+    }
+}
+
+struct SpeedTracker {
+    started_at: Instant,
+    last_sample: Instant,
+    last_bytes: u64,
+    smoothed_bps: f64,
+}
+
+impl SpeedTracker {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started_at: now,
+            last_sample: now,
+            last_bytes: 0,
+            smoothed_bps: 0.0,
+        }
+    }
+
+    /// Updates speed EMA when the refresh interval has elapsed; returns `Some(bps)` when UI should refresh.
+    fn sample(&mut self, received: u64) -> Option<f64> {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_sample);
+        if dt < STATS_REFRESH_INTERVAL {
+            return None;
+        }
+        let delta_bytes = received.saturating_sub(self.last_bytes);
+        let instant_bps = delta_bytes as f64 / dt.as_secs_f64();
+        self.smoothed_bps = if self.smoothed_bps <= 0.0 {
+            let total_dt = now.duration_since(self.started_at).as_secs_f64().max(0.05);
+            (received as f64 / total_dt).max(instant_bps)
+        } else {
+            self.smoothed_bps * 0.7 + instant_bps * 0.3
+        };
+        self.last_sample = now;
+        self.last_bytes = received;
+        Some(self.smoothed_bps)
+    }
+}
+
 fn attach_download(ui: &DownloadsUi, download: &webkit6::Download, download_dir: &Path) {
     let ui_weak = ui.downgrade();
     let dir = download_dir.to_path_buf();
@@ -427,6 +529,34 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
         }
     });
 
+    {
+        let tracker = Rc::new(RefCell::new(SpeedTracker::new()));
+        let status_for_stats = Rc::clone(&status);
+        let status_label_weak = status_label.downgrade();
+        let progress_weak = progress.downgrade();
+        dl.connect_received_data(move |dl, _| {
+            if status_for_stats.get() != DownloadStatus::Active {
+                return;
+            }
+            let received = dl.received_data_length();
+            let Some(bps) = tracker.borrow_mut().sample(received) else {
+                return;
+            };
+            let total = dl
+                .response()
+                .map(|r| r.content_length())
+                .filter(|&len| len > 0);
+            if total.is_none()
+                && let Some(bar) = progress_weak.upgrade()
+            {
+                bar.pulse();
+            }
+            if let Some(lbl) = status_label_weak.upgrade() {
+                lbl.set_text(&format_download_status(received, total, bps));
+            }
+        });
+    }
+
     let status_for_fail = Rc::clone(&status);
     let status_label_weak = status_label.downgrade();
     let cancel_weak = cancel_btn.downgrade();
@@ -457,7 +587,7 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
     let open_weak = open_btn.downgrade();
     let top_row_weak = top_row.downgrade();
     let ui_weak_done = ui.downgrade();
-    dl.connect_finished(move |_| {
+    dl.connect_finished(move |dl| {
         remove_cancel_button(&top_row_weak, &cancel_weak);
         if status_for_done.get() == DownloadStatus::Active {
             status_for_done.set(DownloadStatus::Complete);
@@ -465,7 +595,12 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
                 bar.set_fraction(1.0);
             }
             if let Some(lbl) = status_label_weak.upgrade() {
-                lbl.set_text("Complete");
+                let bytes = dl.received_data_length();
+                if bytes > 0 {
+                    lbl.set_text(&format!("{} · Complete", format_bytes(bytes)));
+                } else {
+                    lbl.set_text("Complete");
+                }
             }
             if let Some(open) = open_weak.upgrade() {
                 open.set_visible(true);
@@ -546,5 +681,35 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn format_bytes_and_eta_are_compact_and_readable() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+
+        assert_eq!(format_eta(6), "6s");
+        assert_eq!(format_eta(60), "1m");
+        assert_eq!(format_eta(134), "2m 14s");
+        assert_eq!(format_eta(3900), "1h 05m");
+    }
+
+    #[test]
+    fn format_download_status_handles_known_and_unknown_totals() {
+        let with_total = format_download_status(
+            10 * 1024 * 1024,
+            Some(40 * 1024 * 1024),
+            5.0 * 1024.0 * 1024.0,
+        );
+        assert_eq!(with_total, "10.0 MB / 40.0 MB · 5.0 MB/s · 6s left");
+
+        let unknown_total = format_download_status(10 * 1024 * 1024, None, 2.0 * 1024.0 * 1024.0);
+        assert_eq!(unknown_total, "10.0 MB · 2.0 MB/s");
+
+        let zero_speed = format_download_status(1024, Some(2048), 0.0);
+        assert_eq!(zero_speed, "1.0 KB / 2.0 KB");
     }
 }
