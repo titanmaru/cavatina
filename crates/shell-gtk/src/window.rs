@@ -815,6 +815,10 @@ fn connect_webview_signals(
         let state = Rc::clone(state);
         let ui = ui.clone();
         webview.connect_create(move |_view, nav_action| {
+            if !nav_action.is_user_gesture() {
+                tracing::warn!("blocked non-user-gesture new-window request");
+                return None;
+            }
             let uri = nav_action
                 .request()
                 .and_then(|req| req.uri())

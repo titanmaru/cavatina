@@ -11,7 +11,22 @@ use libadwaita as adw;
 const MAX_FILENAME_BYTES: usize = 180;
 const FALLBACK_FILENAME: &str = "download";
 const MAX_UNIQUE_ATTEMPTS: u32 = 10_000;
+const MAX_ACTIVE_DOWNLOADS: usize = 6;
 const STATS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+fn is_unsafe_display_char(ch: char) -> bool {
+    ch == '\0'
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+                | '\u{FEFF}'
+        )
+}
 
 /// Manages browser file downloads via WebKitGTK's default [`webkit6::NetworkSession`]
 /// and exposes a compact header bar [`gtk4::MenuButton`] with a progress popover.
@@ -66,6 +81,14 @@ impl DownloadsUi {
             entries: Rc::downgrade(&self.entries),
             parent_weak: self.parent_weak.clone(),
         }
+    }
+
+    fn active_count(&self) -> usize {
+        self.entries
+            .borrow()
+            .iter()
+            .filter(|entry| entry.status.get() == DownloadStatus::Active)
+            .count()
     }
 
     fn refresh_chrome(&self) {
@@ -219,7 +242,7 @@ pub fn sanitize_filename(suggested: &str) -> String {
 
     let filtered: String = last_segment
         .chars()
-        .filter(|ch| *ch != '\0' && !ch.is_ascii_control())
+        .filter(|ch| !is_unsafe_display_char(*ch))
         .collect();
 
     let mut trimmed = filtered.as_str();
@@ -297,22 +320,30 @@ fn path_occupied(path: &Path) -> bool {
 }
 
 fn resolve_downloads_dir() -> PathBuf {
-    let preferred = UserDirs::new()
-        .and_then(|u| u.download_dir().map(Path::to_path_buf))
-        .unwrap_or_else(std::env::temp_dir);
-
-    if let Err(err) = std::fs::create_dir_all(&preferred) {
-        tracing::warn!(
-            %err,
-            path = %preferred.display(),
-            "failed to create downloads directory; falling back to temporary directory"
-        );
-        let fallback = std::env::temp_dir();
-        let _ = std::fs::create_dir_all(&fallback);
-        return fallback;
+    if let Some(preferred) = UserDirs::new().and_then(|u| u.download_dir().map(Path::to_path_buf))
+        && std::fs::create_dir_all(&preferred).is_ok()
+    {
+        return preferred;
     }
 
-    preferred
+    let private_fallback = browser_core::Config::default_data_dir()
+        .map(|d| d.join("downloads"))
+        .unwrap_or_else(|_| PathBuf::from("."));
+    if let Err(err) = std::fs::create_dir_all(&private_fallback) {
+        tracing::warn!(
+            %err,
+            path = %private_fallback.display(),
+            "failed to create private fallback downloads directory"
+        );
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&private_fallback, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    private_fallback
 }
 
 /// Formats a byte count into a compact human-readable string (e.g. `14.2 MB`).
@@ -421,16 +452,28 @@ fn attach_download(ui: &DownloadsUi, download: &webkit6::Download, download_dir:
     let row_created = Rc::new(Cell::new(false));
 
     download.connect_decide_destination(move |dl, suggested| {
-        let safe_name = sanitize_filename(suggested);
-        let dest = unique_destination_path(&dir, &safe_name);
-        dl.set_destination(&dest.to_string_lossy());
-
         if row_created.replace(true) {
             return true;
         }
-        if let Some(ui) = ui_weak.upgrade() {
-            add_download_row(&ui, dl, &safe_name, &dest);
+        let Some(ui) = ui_weak.upgrade() else {
+            dl.cancel();
+            return true;
+        };
+        if ui.active_count() >= MAX_ACTIVE_DOWNLOADS {
+            tracing::warn!(
+                limit = MAX_ACTIVE_DOWNLOADS,
+                suggested,
+                "cancelled download exceeding concurrent download cap"
+            );
+            dl.cancel();
+            return true;
         }
+
+        let safe_name = sanitize_filename(suggested);
+        let dest = unique_destination_path(&dir, &safe_name);
+        dl.set_allow_overwrite(false);
+        dl.set_destination(&dest.to_string_lossy());
+        add_download_row(&ui, dl, &safe_name, &dest);
         true
     });
 }
@@ -644,6 +687,15 @@ mod tests {
         assert_eq!(
             sanitize_filename("dir/\0\x1f  ..secret.txt  "),
             "secret.txt"
+        );
+        // Unicode BiDi Right-to-Left Override (U+202E) spoofing must be stripped.
+        assert_eq!(
+            sanitize_filename("invoice_\u{202E}fdp.sh"),
+            "invoice_fdp.sh"
+        );
+        assert_eq!(
+            sanitize_filename("\u{FEFF}\u{2066}report.pdf\u{2069}"),
+            "report.pdf"
         );
 
         let long_ascii = "a".repeat(250);

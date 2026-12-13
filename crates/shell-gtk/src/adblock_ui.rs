@@ -35,6 +35,15 @@ impl AdblockManager {
     ) -> Self {
         if let Err(err) = std::fs::create_dir_all(&webkit_store_dir) {
             tracing::warn!(%err, path = %webkit_store_dir.display(), "failed to create WebKit filter store dir");
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &webkit_store_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
         }
         let store = webkit6::UserContentFilterStore::new(&webkit_store_dir.to_string_lossy());
         let state = Rc::new(RefCell::new(AdblockState {

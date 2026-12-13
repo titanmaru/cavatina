@@ -16,8 +16,14 @@ pub const DEFAULT_FILTER_LIST_URLS: &[&str] = &[
 /// Maximum number of WebKit Content Blocking rules placed into a single JSON shard.
 pub const MAX_RULES_PER_WEBKIT_SHARD: usize = 45_000;
 
+/// Maximum number of remote filter list URLs fetched in a single refresh.
+pub const MAX_FILTER_LIST_URLS: usize = 16;
+
 /// Maximum response size accepted per remote filter list (15 MiB).
 const MAX_FILTER_LIST_BYTES: u64 = 15 * 1024 * 1024;
+
+/// Maximum HTTP redirects followed when fetching a filter list.
+const MAX_FILTER_REDIRECTS: u32 = 5;
 
 /// Timeout applied to each remote filter list fetch.
 const FILTER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -107,6 +113,13 @@ pub fn load_or_build_webkit_shards(filter_dir: &Path) -> crate::Result<Vec<Strin
 
 /// Fetches HTTPS filter lists from `urls`, compiles them with the baseline rules, and updates `filter_dir`.
 pub fn refresh_filter_lists(filter_dir: &Path, urls: &[String]) -> crate::Result<Vec<String>> {
+    if urls.len() > MAX_FILTER_LIST_URLS {
+        return Err(CoreError::InvalidState(format!(
+            "too many filter list URLs ({}, max {MAX_FILTER_LIST_URLS})",
+            urls.len()
+        )));
+    }
+
     for raw_url in urls {
         validate_https_filter_url(raw_url)?;
     }
@@ -114,6 +127,7 @@ pub fn refresh_filter_lists(filter_dir: &Path, urls: &[String]) -> crate::Result
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .https_only(true)
+            .max_redirects(MAX_FILTER_REDIRECTS)
             .timeout_global(Some(FILTER_FETCH_TIMEOUT))
             .build(),
     );
@@ -155,12 +169,34 @@ fn validate_https_filter_url(raw_url: &str) -> crate::Result<Url> {
             "filter list URL must use https:// scheme: {raw_url}"
         )));
     }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(CoreError::InvalidState(format!(
-            "filter list URL must include a host: {raw_url}"
-        )));
+    match parsed.host() {
+        Some(url::Host::Domain(domain))
+            if !domain.is_empty()
+                && !domain.eq_ignore_ascii_case("localhost")
+                && !domain.to_ascii_lowercase().ends_with(".localhost") =>
+        {
+            Ok(parsed)
+        }
+        Some(url::Host::Ipv4(ip))
+            if !ip.is_loopback()
+                && !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_unspecified() =>
+        {
+            Ok(parsed)
+        }
+        Some(url::Host::Ipv6(ip))
+            if !ip.is_loopback()
+                && !ip.is_unicast_link_local()
+                && !ip.is_unique_local()
+                && !ip.is_unspecified() =>
+        {
+            Ok(parsed)
+        }
+        _ => Err(CoreError::InvalidState(format!(
+            "filter list URL host is missing or non-public: {raw_url}"
+        ))),
     }
-    Ok(parsed)
 }
 
 fn parse_shard_index(file_name: &str) -> Option<usize> {
@@ -219,9 +255,11 @@ fn persist_shards(filter_dir: &Path, shards: &[String]) -> crate::Result<()> {
     ensure_private_dir(filter_dir)?;
 
     for (index, shard) in shards.iter().enumerate() {
-        let path = filter_dir.join(format!("shard-{index}.json"));
-        fs::write(&path, shard)?;
-        set_private_file_permissions(&path)?;
+        let final_path = filter_dir.join(format!("shard-{index}.json"));
+        let tmp_path = filter_dir.join(format!(".shard-{index}.json.tmp"));
+        fs::write(&tmp_path, shard)?;
+        set_private_file_permissions(&tmp_path)?;
+        fs::rename(&tmp_path, &final_path)?;
     }
 
     for (index, stale_path) in list_shard_files(filter_dir)? {
@@ -369,6 +407,26 @@ mod tests {
 
         let invalid_err = refresh_filter_lists(&filter_dir, &["not a valid url".to_string()]);
         assert!(invalid_err.is_err());
+
+        for non_public in [
+            "https://localhost/list.txt",
+            "https://127.0.0.1/list.txt",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/list.txt",
+            "https://[::1]/list.txt",
+        ] {
+            let err = refresh_filter_lists(&filter_dir, &[non_public.to_string()]);
+            assert!(
+                matches!(err, Err(CoreError::InvalidState(_))),
+                "expected non-public URL {non_public} to be rejected"
+            );
+        }
+
+        let too_many: Vec<String> = (0..=MAX_FILTER_LIST_URLS)
+            .map(|i| format!("https://easylist.to/list-{i}.txt"))
+            .collect();
+        let cap_err = refresh_filter_lists(&filter_dir, &too_many);
+        assert!(matches!(cap_err, Err(CoreError::InvalidState(_))));
 
         assert!(!filter_dir.exists());
         Ok(())

@@ -44,8 +44,24 @@ impl Default for HoverUrlPill {
     }
 }
 
+fn is_unsafe_hover_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+                | '\u{FEFF}'
+        )
+}
+
 pub fn format_hover_uri(raw: &str) -> String {
-    let filtered: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let filtered: String = raw
+        .chars()
+        .filter(|ch| !is_unsafe_hover_char(*ch))
+        .collect();
     filtered.trim().to_string()
 }
 
@@ -60,6 +76,12 @@ mod tests {
 
         let with_controls = "  https://example.com/foo\r\n\t ";
         assert_eq!(format_hover_uri(with_controls), "https://example.com/foo");
+
+        let with_bidi = "https://example.com/\u{202E}moc.elgoog";
+        assert_eq!(
+            format_hover_uri(with_bidi),
+            "https://example.com/moc.elgoog"
+        );
 
         let empty_str = "   \r\n\t   ";
         assert_eq!(format_hover_uri(empty_str), "");
