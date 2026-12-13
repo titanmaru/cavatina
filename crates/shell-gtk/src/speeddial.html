@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Speed Dial — Cavatina</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --surface-hover: #fbfbfd;
+      --fg: #1d1d1f;
+      --muted: #6e6e73;
+      --border: rgba(0, 0, 0, 0.08);
+      --border-hover: rgba(0, 0, 0, 0.18);
+      --chip-bg: rgba(0, 0, 0, 0.045);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #121316;
+        --surface: #1c1d22;
+        --surface-hover: #23252c;
+        --fg: #f3f4f6;
+        --muted: #9ca3af;
+        --border: rgba(255, 255, 255, 0.09);
+        --border-hover: rgba(255, 255, 255, 0.22);
+        --chip-bg: rgba(255, 255, 255, 0.06);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: flex;
+      justify-content: center;
+      padding: 72px 28px 56px;
+    }
+
+    main {
+      width: 100%;
+      max-width: 880px;
+    }
+
+    header {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 14px;
+      margin-bottom: 44px;
+    }
+
+    h1 {
+      font-size: 1.85rem;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+    }
+
+    .hints {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    .hint {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      color: var(--muted);
+      background: var(--chip-bg);
+      border: 1px solid var(--border);
+    }
+
+    .hint kbd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.71rem;
+      font-weight: 600;
+      color: var(--fg);
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 104px;
+      padding: 18px 20px;
+      border-radius: 16px;
+      text-decoration: none;
+      color: inherit;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .card:hover,
+    .card:focus-visible {
+      background: var(--surface-hover);
+      border-color: var(--border-hover);
+      outline: none;
+    }
+
+    .card-title {
+      font-size: 0.96rem;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      line-height: 1.35;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .card-domain {
+      margin-top: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.76rem;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .empty {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 28px 20px;
+      border-radius: 16px;
+      color: var(--muted);
+      font-size: 0.92rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Cavatina</h1>
+      <div class="hints" aria-label="Keyboard shortcuts">
+        <span class="hint"><kbd>Ctrl+L</kbd> Address</span>
+        <span class="hint"><kbd>Ctrl+T</kbd> New Tab</span>
+        <span class="hint"><kbd>Ctrl+Shift+O</kbd> Tabs</span>
+        <span class="hint"><kbd>F12</kbd> DevTools</span>
+      </div>
+    </header>
+
+    <section class="grid" aria-label="Speed Dial bookmarks">
+      {{CARDS}}
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,436 @@
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::Result;
+
+const MIN_ZOOM: f64 = 0.25;
+const MAX_ZOOM: f64 = 5.0;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: i64,
+    pub title: String,
+    pub url: String,
+    pub folder: String,
+    pub is_speed_dial: bool,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub visit_count: i64,
+    pub last_visited: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SitePrefs {
+    pub origin: String,
+    pub zoom_level: f64,
+}
+
+pub struct Storage {
+    conn: Connection,
+}
+
+impl Storage {
+    /// Opens (or creates) a SQLite database at `path`, enables WAL mode and
+    /// foreign keys, and runs idempotent schema migrations.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+
+        let storage = Self { conn };
+        storage.migrate()?;
+        Ok(storage)
+    }
+
+    /// Opens an in-memory SQLite database and runs idempotent schema migrations.
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
+        let storage = Self { conn };
+        storage.migrate()?;
+        Ok(storage)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                folder TEXT NOT NULL DEFAULT '',
+                is_speed_dial INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                visit_count INTEGER NOT NULL DEFAULT 1,
+                last_visited INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS site_prefs (
+                origin TEXT PRIMARY KEY,
+                zoom_level REAL NOT NULL DEFAULT 1.0
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                payload TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Adds a bookmark, auto-assigning `position = COALESCE(MAX(position), -1) + 1`.
+    pub fn add_bookmark(
+        &self,
+        title: &str,
+        url: &str,
+        folder: &str,
+        is_speed_dial: bool,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "
+            INSERT INTO bookmarks (title, url, folder, is_speed_dial, position)
+            VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), -1) + 1 FROM bookmarks))
+            ",
+            params![title, url, folder, i64::from(is_speed_dial)],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Lists all bookmarks ordered by `position ASC, id ASC`.
+    pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, title, url, folder, is_speed_dial, position
+            FROM bookmarks
+            ORDER BY position ASC, id ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![], row_to_bookmark)?;
+        let bookmarks = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(bookmarks)
+    }
+
+    /// Lists speed-dial bookmarks ordered by `position ASC, id ASC`.
+    pub fn list_speed_dial(&self) -> Result<Vec<Bookmark>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, title, url, folder, is_speed_dial, position
+            FROM bookmarks
+            WHERE is_speed_dial = 1
+            ORDER BY position ASC, id ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![], row_to_bookmark)?;
+        let bookmarks = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(bookmarks)
+    }
+
+    /// Deletes a bookmark by its `id`.
+    pub fn delete_bookmark(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Seeds default speed-dial bookmarks if the bookmarks table is empty.
+    pub fn seed_default_speed_dial_if_empty(&self) -> Result<()> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM bookmarks", params![], |row| {
+                    row.get(0)
+                })?;
+        if count == 0 {
+            const DEFAULTS: [(&str, &str); 5] = [
+                ("GitHub", "https://github.com"),
+                ("Docs.rs", "https://docs.rs"),
+                ("Rust Book", "https://doc.rust-lang.org/book/"),
+                ("MDN", "https://developer.mozilla.org"),
+                ("WebAuthn.io", "https://webauthn.io"),
+            ];
+            for (title, url) in DEFAULTS {
+                self.add_bookmark(title, url, "", true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a page visit, incrementing `visit_count` and updating `title` and `last_visited`.
+    pub fn record_visit(&self, url: &str, title: &str, timestamp: i64) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO history (url, title, visit_count, last_visited)
+            VALUES (?1, ?2, 1, ?3)
+            ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                visit_count = history.visit_count + 1,
+                last_visited = excluded.last_visited
+            ",
+            params![url, title, timestamp],
+        )?;
+        Ok(())
+    }
+
+    /// Searches history entries whose `url` or `title` match `query` via `LIKE`.
+    pub fn search_history(&self, query: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let escaped = escape_like_pattern(query);
+        let pattern = format!("%{escaped}%");
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, url, title, visit_count, last_visited
+            FROM history
+            WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
+            ORDER BY visit_count DESC, last_visited DESC
+            LIMIT ?2
+            ",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit_i64], |row| {
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                visit_count: row.get(3)?,
+                last_visited: row.get(4)?,
+            })
+        })?;
+        let entries = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(entries)
+    }
+
+    /// Retrieves stored preferences for `origin`, if present.
+    pub fn get_site_prefs(&self, origin: &str) -> Result<Option<SitePrefs>> {
+        let prefs = self
+            .conn
+            .query_row(
+                "SELECT origin, zoom_level FROM site_prefs WHERE origin = ?1",
+                params![origin],
+                |row| {
+                    Ok(SitePrefs {
+                        origin: row.get(0)?,
+                        zoom_level: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(prefs)
+    }
+
+    /// Stores the zoom level for `origin`, clamping to `0.25..=5.0`.
+    pub fn set_site_zoom(&self, origin: &str, zoom_level: f64) -> Result<()> {
+        let clamped = if zoom_level.is_nan() {
+            1.0
+        } else {
+            zoom_level.clamp(MIN_ZOOM, MAX_ZOOM)
+        };
+        self.conn.execute(
+            "
+            INSERT INTO site_prefs (origin, zoom_level)
+            VALUES (?1, ?2)
+            ON CONFLICT(origin) DO UPDATE SET zoom_level = excluded.zoom_level
+            ",
+            params![origin, clamped],
+        )?;
+        Ok(())
+    }
+
+    /// Persists the serialized workspace session JSON as row `id = 1`.
+    pub fn save_session(&self, json: &str, timestamp: i64) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO sessions (id, payload, updated_at)
+            VALUES (1, ?1, ?2)
+            ON CONFLICT(id) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+            ",
+            params![json, timestamp],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the persisted workspace session JSON, if any.
+    pub fn load_session(&self) -> Result<Option<String>> {
+        let payload = self
+            .conn
+            .query_row(
+                "SELECT payload FROM sessions WHERE id = 1",
+                params![],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload)
+    }
+}
+
+fn row_to_bookmark(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
+    Ok(Bookmark {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        url: row.get(2)?,
+        folder: row.get(3)?,
+        is_speed_dial: row.get::<_, i64>(4)? != 0,
+        position: row.get(5)?,
+    })
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn migrations_are_idempotent() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+        storage.migrate()?;
+        storage.migrate()?;
+        assert!(storage.list_bookmarks()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn open_on_disk_creates_parent_dirs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("nested").join("cavatina.sqlite");
+        let storage = Storage::open(&db_path)?;
+        storage.seed_default_speed_dial_if_empty()?;
+        assert_eq!(storage.list_speed_dial()?.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn bookmarks_crud_and_speed_dial_seeding() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+        storage.seed_default_speed_dial_if_empty()?;
+
+        let speed_dial = storage.list_speed_dial()?;
+        assert_eq!(speed_dial.len(), 5);
+        assert_eq!(speed_dial[0].title, "GitHub");
+        assert_eq!(speed_dial[0].url, "https://github.com");
+        assert_eq!(speed_dial[4].title, "WebAuthn.io");
+        assert_eq!(speed_dial[4].position, 4);
+
+        // Calling seed again when non-empty must be a no-op.
+        storage.seed_default_speed_dial_if_empty()?;
+        assert_eq!(storage.list_bookmarks()?.len(), 5);
+
+        let regular_id =
+            storage.add_bookmark("Rust Lang", "https://www.rust-lang.org", "Dev", false)?;
+        let all = storage.list_bookmarks()?;
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[5].id, regular_id);
+        assert_eq!(all[5].position, 5);
+        assert!(!all[5].is_speed_dial);
+        assert_eq!(storage.list_speed_dial()?.len(), 5);
+
+        storage.delete_bookmark(regular_id)?;
+        assert_eq!(storage.list_bookmarks()?.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn history_upsert_and_search() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+
+        storage.record_visit("https://docs.rs", "Docs", 100)?;
+        storage.record_visit("https://docs.rs", "Docs.rs - Rust", 200)?;
+        storage.record_visit("https://github.com/rust-lang", "Rust on GitHub", 300)?;
+        storage.record_visit("https://100%_test.example", "Percent_Check", 400)?;
+
+        let docs_results = storage.search_history("docs", 10)?;
+        assert_eq!(docs_results.len(), 1);
+        assert_eq!(docs_results[0].title, "Docs.rs - Rust");
+        assert_eq!(docs_results[0].visit_count, 2);
+        assert_eq!(docs_results[0].last_visited, 200);
+
+        let all = storage.search_history("", 2)?;
+        assert_eq!(all.len(), 2);
+        // Most visited first, then most recently visited.
+        assert_eq!(all[0].url, "https://docs.rs");
+        assert_eq!(all[1].url, "https://100%_test.example");
+
+        // Special LIKE characters are treated literally.
+        let literal = storage.search_history("100%_test", 10)?;
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].url, "https://100%_test.example");
+
+        assert!(storage.search_history("docs", 0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn site_zoom_clamping_and_upsert() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+        assert!(storage.get_site_prefs("https://example.com")?.is_none());
+
+        storage.set_site_zoom("https://example.com", 0.05)?;
+        let low = storage
+            .get_site_prefs("https://example.com")?
+            .ok_or("missing site prefs")?;
+        assert!((low.zoom_level - 0.25).abs() < f64::EPSILON);
+
+        storage.set_site_zoom("https://example.com", 12.0)?;
+        let high = storage
+            .get_site_prefs("https://example.com")?
+            .ok_or("missing site prefs")?;
+        assert!((high.zoom_level - 5.0).abs() < f64::EPSILON);
+
+        storage.set_site_zoom("https://example.com", 1.5)?;
+        let normal = storage
+            .get_site_prefs("https://example.com")?
+            .ok_or("missing site prefs")?;
+        assert!((normal.zoom_level - 1.5).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn session_save_and_load_overwrites_singleton_row() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+        assert!(storage.load_session()?.is_none());
+
+        storage.save_session(r#"{"version":1}"#, 1_000)?;
+        assert_eq!(storage.load_session()?.as_deref(), Some(r#"{"version":1}"#));
+
+        storage.save_session(r#"{"version":2}"#, 2_000)?;
+        assert_eq!(storage.load_session()?.as_deref(), Some(r#"{"version":2}"#));
+        Ok(())
+    }
+}

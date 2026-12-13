@@ -1,0 +1,23 @@
+[package]
+name = "shell-gtk"
+description = "Native GTK4, libadwaita, and WebKitGTK 6.0 Wayland shell for the Cavatina browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "cavatina"
+path = "src/main.rs"
+
+[dependencies]
+browser-core = { path = "../browser-core" }
+gtk4.workspace = true
+libadwaita.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+webkit6.workspace = true
+
+[lints]
+workspace = true

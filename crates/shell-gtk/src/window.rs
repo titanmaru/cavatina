@@ -1,0 +1,700 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use adw::prelude::*;
+use browser_core::config::SPEED_DIAL_URL;
+use browser_core::{Config, OmniboxInput, Storage, TabId, WorkspaceManager};
+use gtk4::prelude::*;
+use libadwaita as adw;
+use webkit6::prelude::*;
+
+const SPEED_DIAL_TEMPLATE: &str = include_str!("speeddial.html");
+const DEFAULT_WIDTH: i32 = 1280;
+const DEFAULT_HEIGHT: i32 = 820;
+
+#[derive(Clone)]
+struct UiRefs {
+    tab_view: adw::TabView,
+    overview: adw::TabOverview,
+    omnibox: gtk4::Entry,
+    back_btn: gtk4::Button,
+    forward_btn: gtk4::Button,
+    reload_btn: gtk4::Button,
+    config: Rc<Config>,
+    storage: Rc<Storage>,
+}
+
+struct BrowserState {
+    workspace_manager: WorkspaceManager,
+    pages: HashMap<TabId, (adw::TabPage, webkit6::WebView)>,
+    page_to_tab: HashMap<adw::TabPage, TabId>,
+}
+
+/// Builds the main Cavatina browser window and opens the configured homepage tab.
+pub fn build_window(
+    app: &adw::Application,
+    config: Config,
+    storage: Storage,
+) -> adw::ApplicationWindow {
+    let config = Rc::new(config);
+    let storage = Rc::new(storage);
+
+    register_cavatina_scheme(&storage);
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Cavatina")
+        .default_width(DEFAULT_WIDTH)
+        .default_height(DEFAULT_HEIGHT)
+        .build();
+
+    let tab_view = adw::TabView::new();
+
+    let header_bar = adw::HeaderBar::new();
+
+    let back_btn = gtk4::Button::from_icon_name("go-previous-symbolic");
+    back_btn.add_css_class("flat");
+    back_btn.set_tooltip_text(Some("Back (Alt+Left)"));
+    back_btn.set_sensitive(false);
+
+    let forward_btn = gtk4::Button::from_icon_name("go-next-symbolic");
+    forward_btn.add_css_class("flat");
+    forward_btn.set_tooltip_text(Some("Forward (Alt+Right)"));
+    forward_btn.set_sensitive(false);
+
+    let reload_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    reload_btn.add_css_class("flat");
+    reload_btn.set_tooltip_text(Some("Reload (Ctrl+R)"));
+
+    header_bar.pack_start(&back_btn);
+    header_bar.pack_start(&forward_btn);
+    header_bar.pack_start(&reload_btn);
+
+    let omnibox = gtk4::Entry::builder()
+        .hexpand(true)
+        .placeholder_text("Search or enter URL (g, gh, rs, mdn)")
+        .build();
+    omnibox.add_css_class("cavatina-omnibox");
+
+    let omnibox_clamp = adw::Clamp::builder()
+        .maximum_size(640)
+        .hexpand(true)
+        .child(&omnibox)
+        .build();
+    header_bar.set_title_widget(Some(&omnibox_clamp));
+
+    let devtools_btn = gtk4::Button::from_icon_name("utilities-terminal-symbolic");
+    devtools_btn.add_css_class("flat");
+    devtools_btn.set_tooltip_text(Some("Developer Tools (F12)"));
+
+    let tab_button = adw::TabButton::new();
+    tab_button.set_view(Some(&tab_view));
+    tab_button.set_tooltip_text(Some("Tab Overview (Ctrl+Shift+O)"));
+
+    let new_tab_btn = gtk4::Button::from_icon_name("tab-new-symbolic");
+    new_tab_btn.add_css_class("flat");
+    new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
+
+    header_bar.pack_end(&devtools_btn);
+    header_bar.pack_end(&tab_button);
+    header_bar.pack_end(&new_tab_btn);
+
+    let tab_bar = adw::TabBar::new();
+    tab_bar.set_view(Some(&tab_view));
+    tab_bar.set_autohide(false);
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header_bar);
+    toolbar_view.add_top_bar(&tab_bar);
+    toolbar_view.set_content(Some(&tab_view));
+
+    let overview = adw::TabOverview::new();
+    overview.set_view(Some(&tab_view));
+    overview.set_enable_new_tab(true);
+    overview.set_child(Some(&toolbar_view));
+
+    window.set_content(Some(&overview));
+
+    let ui = UiRefs {
+        tab_view,
+        overview,
+        omnibox,
+        back_btn,
+        forward_btn,
+        reload_btn,
+        config: Rc::clone(&config),
+        storage: Rc::clone(&storage),
+    };
+
+    let state = Rc::new(RefCell::new(BrowserState {
+        workspace_manager: WorkspaceManager::new(),
+        pages: HashMap::new(),
+        page_to_tab: HashMap::new(),
+    }));
+
+    wire_tab_view(&state, &ui);
+    wire_nav_controls(&state, &ui, &devtools_btn, &tab_button, &new_tab_btn);
+    wire_shortcuts(&window, &state, &ui);
+
+    let initial_url = if config.homepage.trim().is_empty() {
+        SPEED_DIAL_URL
+    } else {
+        config.homepage.as_str()
+    };
+    open_new_tab(&state, &ui, initial_url, false);
+
+    window
+}
+
+fn register_cavatina_scheme(storage: &Rc<Storage>) {
+    let Some(context) = webkit6::WebContext::default() else {
+        tracing::warn!("no default WebContext available; skipping cavatina:// URI scheme");
+        return;
+    };
+
+    let storage = Rc::clone(storage);
+    context.register_uri_scheme("cavatina", move |request| {
+        let uri = request.uri().map(|u| u.to_string()).unwrap_or_default();
+
+        let html = if uri == SPEED_DIAL_URL || uri == format!("{SPEED_DIAL_URL}/") {
+            render_speed_dial_html(&storage)
+        } else {
+            render_not_found_html(&uri)
+        };
+
+        let bytes = webkit6::glib::Bytes::from_owned(html.into_bytes());
+        let len = i64::try_from(bytes.len()).unwrap_or(-1);
+        let stream = webkit6::gio::MemoryInputStream::from_bytes(&bytes);
+        request.finish(&stream, len, Some("text/html; charset=utf-8"));
+    });
+}
+
+fn render_speed_dial_html(storage: &Storage) -> String {
+    let bookmarks = match storage.list_speed_dial() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(%err, "failed to load speed dial bookmarks");
+            Vec::new()
+        }
+    };
+
+    let cards = if bookmarks.is_empty() {
+        String::from("<p class=\"empty\">No speed dial bookmarks yet.</p>")
+    } else {
+        let mut out = String::new();
+        for bookmark in bookmarks {
+            let escaped_url = escape_html(&bookmark.url);
+            let title_source = if bookmark.title.trim().is_empty() {
+                extract_domain(&bookmark.url)
+            } else {
+                bookmark.title.as_str()
+            };
+            let escaped_title = escape_html(title_source);
+            let escaped_domain = escape_html(extract_domain(&bookmark.url));
+            out.push_str("<a class=\"card\" href=\"");
+            out.push_str(&escaped_url);
+            out.push_str("\"><div class=\"card-title\">");
+            out.push_str(&escaped_title);
+            out.push_str("</div><div class=\"card-domain\">");
+            out.push_str(&escaped_domain);
+            out.push_str("</div></a>");
+        }
+        out
+    };
+
+    SPEED_DIAL_TEMPLATE.replace("{{CARDS}}", &cards)
+}
+
+fn render_not_found_html(uri: &str) -> String {
+    let escaped = escape_html(uri);
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Not Found</title></head>\
+         <body style=\"font-family:sans-serif;padding:2rem;\">\
+         <h1>Unknown internal page</h1><p><code>{escaped}</code></p></body></html>"
+    )
+}
+
+fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        ui.tab_view.connect_selected_page_notify(move |view| {
+            let Some(page) = view.selected_page() else {
+                return;
+            };
+
+            let selected = {
+                let mut st = state.borrow_mut();
+                let Some(&tab_id) = st.page_to_tab.get(&page) else {
+                    return;
+                };
+                let _ = st.workspace_manager.activate_tab(tab_id, now_unix_secs());
+                let url = st
+                    .workspace_manager
+                    .active_workspace()
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.url.clone())
+                    .unwrap_or_default();
+                let webview = st.pages.get(&tab_id).map(|(_, wv)| wv.clone());
+                (url, webview)
+            };
+
+            ui_clone.omnibox.set_text(&selected.0);
+            if let Some(webview) = selected.1 {
+                sync_nav_buttons(&webview, &ui_clone);
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        ui.tab_view.connect_close_page(move |view, page| {
+            {
+                let mut st = state.borrow_mut();
+                if let Some(tab_id) = st.page_to_tab.remove(page) {
+                    st.pages.remove(&tab_id);
+                    let _ = st.workspace_manager.close_tab(tab_id);
+                }
+            }
+
+            view.close_page_finish(page, true);
+
+            if view.n_pages() == 0 {
+                open_new_tab(&state, &ui_clone, SPEED_DIAL_URL, false);
+            }
+
+            gtk4::glib::Propagation::Stop
+        });
+    }
+
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        ui.overview
+            .connect_create_tab(move |_| open_new_tab(&state, &ui_clone, SPEED_DIAL_URL, false));
+    }
+}
+
+fn wire_nav_controls(
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+    devtools_btn: &gtk4::Button,
+    tab_button: &adw::TabButton,
+    new_tab_btn: &gtk4::Button,
+) {
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        ui.back_btn.connect_clicked(move |_| {
+            if let Some(view) = active_webview(&state, &ui_clone) {
+                view.go_back();
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        ui.forward_btn.connect_clicked(move |_| {
+            if let Some(view) = active_webview(&state, &ui_clone) {
+                view.go_forward();
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        ui.reload_btn.connect_clicked(move |_| {
+            if let Some(view) = active_webview(&state, &ui_clone) {
+                if view.is_loading() {
+                    view.stop_loading();
+                } else {
+                    view.reload();
+                }
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        devtools_btn.connect_clicked(move |_| {
+            if let Some(view) = active_webview(&state, &ui_clone)
+                && let Some(inspector) = view.inspector()
+            {
+                inspector.show();
+            }
+        });
+    }
+
+    {
+        let overview = ui.overview.clone();
+        tab_button.connect_clicked(move |_| {
+            overview.set_open(true);
+        });
+    }
+
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        new_tab_btn.connect_clicked(move |_| {
+            open_new_tab(&state, &ui_clone, SPEED_DIAL_URL, true);
+        });
+    }
+
+    {
+        let state = Rc::clone(state);
+        let ui_clone = ui.clone();
+        ui.omnibox.connect_activate(move |entry| {
+            let raw = entry.text();
+            let action = OmniboxInput::resolve(raw.as_str(), &ui_clone.config);
+            let target = action.target_url().to_owned();
+
+            if let Some(page) = ui_clone.tab_view.selected_page() {
+                let active_pair = {
+                    let mut st = state.borrow_mut();
+                    st.page_to_tab.get(&page).copied().and_then(|tab_id| {
+                        let title = display_title_for_uri(&target, "");
+                        let _ = st.workspace_manager.update_tab(
+                            tab_id,
+                            Some(target.clone()),
+                            Some(title.clone()),
+                        );
+                        st.pages
+                            .get(&tab_id)
+                            .cloned()
+                            .map(|(tab_page, view)| (tab_page, view, title))
+                    })
+                };
+
+                if let Some((tab_page, view, title)) = active_pair {
+                    tab_page.set_title(&title);
+                    entry.set_text(&target);
+                    view.load_uri(&target);
+                    view.grab_focus();
+                    return;
+                }
+            }
+
+            open_new_tab(&state, &ui_clone, &target, false);
+        });
+    }
+}
+
+fn wire_shortcuts(window: &adw::ApplicationWindow, state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+    let controller = gtk4::EventControllerKey::new();
+    controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
+
+    let state = Rc::clone(state);
+    let ui = ui.clone();
+    controller.connect_key_pressed(move |_, key, _keycode, modifiers| {
+        let relevant = modifiers
+            & (gtk4::gdk::ModifierType::CONTROL_MASK
+                | gtk4::gdk::ModifierType::SHIFT_MASK
+                | gtk4::gdk::ModifierType::ALT_MASK);
+
+        let ctrl_only = relevant == gtk4::gdk::ModifierType::CONTROL_MASK;
+        let ctrl_shift = relevant
+            == (gtk4::gdk::ModifierType::CONTROL_MASK | gtk4::gdk::ModifierType::SHIFT_MASK);
+        let alt_only = relevant == gtk4::gdk::ModifierType::ALT_MASK;
+
+        if ctrl_shift && matches!(key, gtk4::gdk::Key::t | gtk4::gdk::Key::T) {
+            reopen_last_closed_tab(&state, &ui);
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if ctrl_shift && matches!(key, gtk4::gdk::Key::o | gtk4::gdk::Key::O) {
+            ui.overview.set_open(!ui.overview.is_open());
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if ctrl_only && matches!(key, gtk4::gdk::Key::t | gtk4::gdk::Key::T) {
+            open_new_tab(&state, &ui, SPEED_DIAL_URL, true);
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if ctrl_only && matches!(key, gtk4::gdk::Key::w | gtk4::gdk::Key::W) {
+            if let Some(page) = ui.tab_view.selected_page() {
+                ui.tab_view.close_page(&page);
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if ctrl_only && matches!(key, gtk4::gdk::Key::l | gtk4::gdk::Key::L) {
+            focus_omnibox(&ui);
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if (ctrl_only && matches!(key, gtk4::gdk::Key::r | gtk4::gdk::Key::R))
+            || (relevant.is_empty() && key == gtk4::gdk::Key::F5)
+        {
+            if let Some(view) = active_webview(&state, &ui) {
+                view.reload();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if relevant.is_empty() && key == gtk4::gdk::Key::F12 {
+            if let Some(view) = active_webview(&state, &ui)
+                && let Some(inspector) = view.inspector()
+            {
+                inspector.show();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if alt_only && key == gtk4::gdk::Key::Left {
+            if let Some(view) = active_webview(&state, &ui) {
+                view.go_back();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if alt_only && key == gtk4::gdk::Key::Right {
+            if let Some(view) = active_webview(&state, &ui) {
+                view.go_forward();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        gtk4::glib::Propagation::Proceed
+    });
+
+    window.add_controller(controller);
+}
+
+fn open_new_tab(
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+    url: &str,
+    focus_bar: bool,
+) -> adw::TabPage {
+    let initial_title = display_title_for_uri(url, "");
+    let tab_id = {
+        let mut st = state.borrow_mut();
+        st.workspace_manager
+            .open_tab(url, &initial_title, now_unix_secs())
+    };
+
+    attach_tab_page(state, ui, tab_id, url, &initial_title, focus_bar)
+}
+
+fn reopen_last_closed_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+    let reopened = {
+        let mut st = state.borrow_mut();
+        let maybe_id = st.workspace_manager.reopen_last_closed(now_unix_secs());
+        maybe_id.map(|tab_id| {
+            let (url, title) = st
+                .workspace_manager
+                .active_workspace()
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| (t.url.clone(), display_title_for_uri(&t.url, &t.title)))
+                .unwrap_or_else(|| (SPEED_DIAL_URL.to_owned(), String::from("Speed Dial")));
+            (tab_id, url, title)
+        })
+    };
+
+    let Some((tab_id, url, title)) = reopened else {
+        return;
+    };
+
+    attach_tab_page(state, ui, tab_id, &url, &title, false);
+}
+
+fn attach_tab_page(
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+    tab_id: TabId,
+    url: &str,
+    initial_title: &str,
+    focus_bar: bool,
+) -> adw::TabPage {
+    let webview = webkit6::WebView::new();
+    webview.set_vexpand(true);
+    webview.set_hexpand(true);
+
+    if let Some(settings) = webkit6::prelude::WebViewExt::settings(&webview) {
+        settings.set_enable_developer_extras(true);
+    }
+
+    let tab_page = ui.tab_view.append(&webview);
+    tab_page.set_title(initial_title);
+
+    {
+        let mut st = state.borrow_mut();
+        st.pages.insert(tab_id, (tab_page.clone(), webview.clone()));
+        st.page_to_tab.insert(tab_page.clone(), tab_id);
+    }
+
+    connect_webview_signals(tab_id, &tab_page, &webview, state, ui);
+
+    ui.tab_view.set_selected_page(&tab_page);
+    ui.omnibox.set_text(url);
+    sync_nav_buttons(&webview, ui);
+    webview.load_uri(url);
+
+    if focus_bar {
+        focus_omnibox(ui);
+    }
+
+    tab_page
+}
+
+fn connect_webview_signals(
+    tab_id: TabId,
+    tab_page: &adw::TabPage,
+    webview: &webkit6::WebView,
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+) {
+    {
+        let state = Rc::clone(state);
+        let ui = ui.clone();
+        let tab_page = tab_page.clone();
+        webview.connect_uri_notify(move |view| {
+            let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+            let raw_title = view.title().map(|t| t.to_string()).unwrap_or_default();
+            let title = display_title_for_uri(&uri, &raw_title);
+
+            tab_page.set_title(&title);
+
+            {
+                let mut st = state.borrow_mut();
+                let _ =
+                    st.workspace_manager
+                        .update_tab(tab_id, Some(uri.clone()), Some(title.clone()));
+            }
+
+            if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
+                if !ui.omnibox.has_focus() {
+                    ui.omnibox.set_text(&uri);
+                }
+                sync_nav_buttons(view, &ui);
+            }
+
+            if !uri.is_empty()
+                && !uri.starts_with("cavatina://")
+                && let Err(err) = ui.storage.record_visit(&uri, &title, now_unix_secs_i64())
+            {
+                tracing::warn!(%err, %uri, "failed to record visit");
+            }
+        });
+    }
+
+    {
+        let state = Rc::clone(state);
+        let ui = ui.clone();
+        let tab_page = tab_page.clone();
+        webview.connect_title_notify(move |view| {
+            let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+            let raw_title = view.title().map(|t| t.to_string()).unwrap_or_default();
+            let title = display_title_for_uri(&uri, &raw_title);
+
+            tab_page.set_title(&title);
+
+            {
+                let mut st = state.borrow_mut();
+                let _ = st
+                    .workspace_manager
+                    .update_tab(tab_id, Some(uri), Some(title));
+            }
+
+            if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
+                sync_nav_buttons(view, &ui);
+            }
+        });
+    }
+
+    {
+        let ui = ui.clone();
+        let tab_page = tab_page.clone();
+        webview.connect_is_loading_notify(move |view| {
+            tab_page.set_loading(view.is_loading());
+            if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
+                sync_nav_buttons(view, &ui);
+            }
+        });
+    }
+}
+
+fn sync_nav_buttons(view: &webkit6::WebView, ui: &UiRefs) {
+    ui.back_btn.set_sensitive(view.can_go_back());
+    ui.forward_btn.set_sensitive(view.can_go_forward());
+    if view.is_loading() {
+        ui.reload_btn.set_icon_name("process-stop-symbolic");
+        ui.reload_btn.set_tooltip_text(Some("Stop loading"));
+    } else {
+        ui.reload_btn.set_icon_name("view-refresh-symbolic");
+        ui.reload_btn.set_tooltip_text(Some("Reload (Ctrl+R)"));
+    }
+}
+
+fn active_webview(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) -> Option<webkit6::WebView> {
+    let page = ui.tab_view.selected_page()?;
+    let st = state.borrow();
+    let tab_id = st.page_to_tab.get(&page)?;
+    st.pages.get(tab_id).map(|(_, view)| view.clone())
+}
+
+fn focus_omnibox(ui: &UiRefs) {
+    ui.omnibox.grab_focus();
+    ui.omnibox.select_region(0, -1);
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_secs_i64() -> i64 {
+    i64::try_from(now_unix_secs()).unwrap_or(i64::MAX)
+}
+
+fn display_title_for_uri(uri: &str, raw_title: &str) -> String {
+    let trimmed = raw_title.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    if uri == SPEED_DIAL_URL || uri == format!("{SPEED_DIAL_URL}/") {
+        return String::from("Speed Dial");
+    }
+    let domain = extract_domain(uri);
+    if !domain.is_empty() {
+        return domain.to_owned();
+    }
+    String::from("New Tab")
+}
+
+fn extract_domain(raw_url: &str) -> &str {
+    let without_scheme = match raw_url.find("://") {
+        Some(idx) => &raw_url[idx + 3..],
+        None => raw_url,
+    };
+    let host_and_port = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    host_and_port.rsplit('@').next().unwrap_or("")
+}
+
+fn escape_html(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}

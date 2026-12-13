@@ -1,0 +1,103 @@
+# Cavatina
+
+A fast, minimal, keyboard-first web browser written in Rust for Linux (Wayland / GNOME), pairing classic-Opera ergonomics with a native `libadwaita` UI and an engine-agnostic Rust core.
+
+## Architecture
+
+Cavatina separates browser logic from the platform UI and rendering engine across two workspace crates:
+
+- **`crates/browser-core`** — Pure Rust with zero GUI or browser-engine dependencies:
+  - TOML configuration (`~/.config/cavatina/config.toml`)
+  - Bundled SQLite storage (`~/.local/share/cavatina/browser.db`) with idempotent migrations for bookmarks, history, site preferences, and sessions
+  - Multi-workspace and tab state machine (pinning, closed-tab stack, idle hibernation scheduler)
+  - Omnibox URL, domain, and classic-Opera bang resolver with fuzzy suggestion ranking
+- **`crates/shell-gtk`** — Thin native GTK4 + `libadwaita` (`AdwTabView`, `AdwTabBar`, `AdwTabOverview`) + WebKitGTK 6.0 Wayland shell (~5.2 MB release binary). Keeping `browser-core` decoupled makes it possible to add an alternative Chromium/CEF shell (`shell-cef`) in the future without rewriting core browser logic.
+
+## Features (v0.1)
+
+Implemented today:
+
+- **Native `libadwaita` chrome** — `AdwTabBar` with drag-to-reorder and loading spinners, Safari-style `AdwTabOverview` tab grid, centered pill omnibox, and automatic GNOME light/dark + accent color sync
+- **Instant local Speed Dial** (`cavatina://speeddial`) backed by SQLite
+- **Classic-Opera keyword bangs** (`g`, `gh`, `rs`, `crates`, `mdn`, `ddg`) customizable via TOML
+- **Developer & navigation essentials** — Built-in WebKit Developer Tools (`F12`), history recording, and keyboard shortcuts (`Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Shift+O`, `Ctrl+L`, `Ctrl+R` / `F5`, `Alt+Left` / `Alt+Right`)
+- **Strict Rust hygiene** — Edition 2024 with `forbid(unsafe_code)` and `deny(clippy::unwrap_used, clippy::expect_used)`
+
+## Roadmap (Planned)
+
+- **M1**: iPhone / mobile passkey login via standalone Rust caBLEv2 + `/dev/uhid` bridge
+- **M2–M3**: `adblock-rust` → `WebKitUserContentFilterStore` ad/tracker blocking, `Ctrl+K` command/tab/history palette, `F4` collapsible side panel, live idle tab hibernation, and session restore
+- **M4**: Downloads popover, per-origin permissions & zoom, ephemeral private windows, and `.desktop` launcher
+- **Future**: Optional `shell-cef` backend for Widevine DRM and full Blink parity
+
+## Prerequisites
+
+On Ubuntu 26.04 or compatible Debian-based distributions:
+
+```bash
+sudo apt install -y libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev gstreamer1.0-plugins-bad
+```
+
+Ensure a Rust toolchain (edition 2024) is installed via [rustup](https://rustup.rs/). [`just`](https://github.com/casey/just) and [`cargo-nextest`](https://nexte.st/) are optional task-runner conveniences.
+
+## Build & Run
+
+Using `just`:
+
+```bash
+# Run clippy and tests across the full workspace
+just check
+
+# Build and launch the optimized release binary
+just run
+
+# Build and launch an unoptimized debug build for fast iteration
+just dev
+
+# Check and test only browser-core (no GTK/WebKit dev headers required)
+just check-core
+```
+
+Without `just` (plain `cargo`):
+
+```bash
+# Full workspace check & test
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+
+# Release run
+RUST_LOG=info cargo run --release -p shell-gtk --bin cavatina
+
+# Debug run
+RUST_LOG=info cargo run -p shell-gtk --bin cavatina
+
+# Core-only check & test
+cargo clippy -p browser-core --all-targets -- -D warnings
+cargo test -p browser-core
+```
+
+## Configuration
+
+Cavatina reads configuration from `~/.config/cavatina/config.toml` (falling back to built-in defaults if the file is absent). Copy [`config.example.toml`](config.example.toml) to get started:
+
+```bash
+mkdir -p ~/.config/cavatina
+cp config.example.toml ~/.config/cavatina/config.toml
+```
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+L` | Focus omnibox |
+| `Ctrl+T` | New tab (Speed Dial) |
+| `Ctrl+W` | Close current tab |
+| `Ctrl+Shift+T` | Reopen last closed tab |
+| `Ctrl+Shift+O` | Toggle Tab Overview grid |
+| `Ctrl+R` / `F5` | Reload page |
+| `Alt+Left` / `Alt+Right` | Back / Forward |
+| `F12` | Open WebKit Developer Tools |
+
+## License
+
+Licensed under the [MIT License](LICENSE).

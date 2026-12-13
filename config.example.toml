@@ -1,0 +1,25 @@
+# Cavatina example configuration
+# Copy to ~/.config/cavatina/config.toml to customize defaults.
+
+# Initial URL opened in new windows or when submitting an empty omnibox.
+homepage = "cavatina://speeddial"
+
+# Default search engine URL template (`{}` is replaced with the percent-encoded query).
+default_search_url = "https://duckduckgo.com/?q={}"
+
+# Inactivity duration in seconds before background tabs are eligible for hibernation.
+hibernation_timeout_secs = 900
+
+# Set to true if GPU drivers misbehave with WebKitGTK DMA-BUF rendering.
+# When true, Cavatina logs a reminder to launch with WEBKIT_DISABLE_DMABUF_RENDERER=1.
+disable_dmabuf = false
+
+# Classic-Opera bang keyword search templates.
+# Example usage in the omnibox: `rs reqwest` or `gh libadwaita`
+[bangs]
+g = "https://www.google.com/search?q={}"
+gh = "https://github.com/search?q={}"
+rs = "https://docs.rs/releases/search?query={}"
+crates = "https://crates.io/search?q={}"
+mdn = "https://developer.mozilla.org/en-US/search?q={}"
+ddg = "https://duckduckgo.com/?q={}"
