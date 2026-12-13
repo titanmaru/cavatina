@@ -21,6 +21,10 @@ pub struct Config {
     pub hibernation_timeout_secs: u64,
     /// Disables WebKitGTK DMA-BUF rendering when GPU drivers misbehave.
     pub disable_dmabuf: bool,
+    /// Enables the built-in ad & tracker content blocker by default.
+    pub adblock_enabled: bool,
+    /// HTTPS Adblock Plus filter list URLs fetched in the background (e.g. EasyList / EasyPrivacy).
+    pub adblock_list_urls: Vec<String>,
     /// Opera-style bang keyword search templates keyed by short token (e.g. `"g"`, `"gh"`).
     pub bangs: BTreeMap<String, String>,
 }
@@ -59,6 +63,11 @@ impl Default for Config {
             default_search_url: "https://duckduckgo.com/?q={}".to_string(),
             hibernation_timeout_secs: 900,
             disable_dmabuf: false,
+            adblock_enabled: true,
+            adblock_list_urls: crate::adblock::DEFAULT_FILTER_LIST_URLS
+                .iter()
+                .map(|url| (*url).to_string())
+                .collect(),
             bangs,
         }
     }

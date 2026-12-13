@@ -1,9 +1,14 @@
+pub mod adblock;
 pub mod config;
 pub mod error;
 pub mod omnibox;
 pub mod storage;
 pub mod workspace;
 
+pub use adblock::{
+    DEFAULT_FILTER_LIST_URLS, MAX_RULES_PER_WEBKIT_SHARD, compile_rules_to_webkit_shards,
+    load_or_build_webkit_shards, refresh_filter_lists,
+};
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use omnibox::{OmniboxAction, OmniboxInput, OmniboxSuggestion};

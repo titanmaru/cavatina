@@ -1,0 +1,550 @@
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+
+use directories::UserDirs;
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+
+const MAX_FILENAME_BYTES: usize = 180;
+const FALLBACK_FILENAME: &str = "download";
+const MAX_UNIQUE_ATTEMPTS: u32 = 10_000;
+
+/// Manages browser file downloads via WebKitGTK's default [`webkit6::NetworkSession`]
+/// and exposes a compact header bar [`gtk4::MenuButton`] with a progress popover.
+#[derive(Clone)]
+pub struct DownloadsManager {
+    button: gtk4::MenuButton,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadStatus {
+    Active,
+    Cancelled,
+    Failed,
+    Complete,
+}
+
+struct DownloadEntry {
+    row: gtk4::Box,
+    status: Rc<Cell<DownloadStatus>>,
+}
+
+#[derive(Clone)]
+struct DownloadsUi {
+    button: gtk4::MenuButton,
+    popover: gtk4::Popover,
+    list_box: gtk4::Box,
+    empty_label: gtk4::Label,
+    clear_btn: gtk4::Button,
+    entries: Rc<RefCell<Vec<DownloadEntry>>>,
+    parent_weak: glib::WeakRef<adw::ApplicationWindow>,
+}
+
+#[derive(Clone)]
+struct DownloadsUiWeak {
+    button: glib::WeakRef<gtk4::MenuButton>,
+    popover: glib::WeakRef<gtk4::Popover>,
+    list_box: glib::WeakRef<gtk4::Box>,
+    empty_label: glib::WeakRef<gtk4::Label>,
+    clear_btn: glib::WeakRef<gtk4::Button>,
+    entries: Weak<RefCell<Vec<DownloadEntry>>>,
+    parent_weak: glib::WeakRef<adw::ApplicationWindow>,
+}
+
+impl DownloadsUi {
+    fn downgrade(&self) -> DownloadsUiWeak {
+        DownloadsUiWeak {
+            button: self.button.downgrade(),
+            popover: self.popover.downgrade(),
+            list_box: self.list_box.downgrade(),
+            empty_label: self.empty_label.downgrade(),
+            clear_btn: self.clear_btn.downgrade(),
+            entries: Rc::downgrade(&self.entries),
+            parent_weak: self.parent_weak.clone(),
+        }
+    }
+
+    fn refresh_chrome(&self) {
+        let entries = self.entries.borrow();
+        let has_active = entries
+            .iter()
+            .any(|entry| entry.status.get() == DownloadStatus::Active);
+        let has_finished = entries
+            .iter()
+            .any(|entry| entry.status.get() != DownloadStatus::Active);
+
+        self.empty_label.set_visible(entries.is_empty());
+        self.clear_btn.set_sensitive(has_finished);
+
+        if has_active {
+            self.button.add_css_class("accent");
+        } else {
+            self.button.remove_css_class("accent");
+        }
+    }
+}
+
+impl DownloadsUiWeak {
+    fn upgrade(&self) -> Option<DownloadsUi> {
+        Some(DownloadsUi {
+            button: self.button.upgrade()?,
+            popover: self.popover.upgrade()?,
+            list_box: self.list_box.upgrade()?,
+            empty_label: self.empty_label.upgrade()?,
+            clear_btn: self.clear_btn.upgrade()?,
+            entries: self.entries.upgrade()?,
+            parent_weak: self.parent_weak.clone(),
+        })
+    }
+}
+
+impl DownloadsManager {
+    /// Creates the Downloads button + popover and hooks `NetworkSession::default()`'s
+    /// `download-started` signal.
+    pub fn new(parent_window: &adw::ApplicationWindow) -> Self {
+        let button = gtk4::MenuButton::new();
+        button.set_icon_name("folder-download-symbolic");
+        button.add_css_class("flat");
+        button.set_tooltip_text(Some("Downloads"));
+
+        let popover = gtk4::Popover::new();
+        popover.add_css_class("cavatina-downloads-popover");
+        popover.set_width_request(320);
+
+        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        root_box.set_margin_top(10);
+        root_box.set_margin_bottom(10);
+        root_box.set_margin_start(10);
+        root_box.set_margin_end(10);
+
+        let header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let title_label = gtk4::Label::new(Some("Downloads"));
+        title_label.set_xalign(0.0);
+        title_label.set_hexpand(true);
+        title_label.add_css_class("heading");
+
+        let clear_btn = gtk4::Button::with_label("Clear");
+        clear_btn.add_css_class("flat");
+        clear_btn.set_tooltip_text(Some("Clear finished downloads"));
+        clear_btn.set_sensitive(false);
+
+        header_row.append(&title_label);
+        header_row.append(&clear_btn);
+        root_box.append(&header_row);
+
+        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let empty_label = gtk4::Label::new(Some("No downloads yet"));
+        empty_label.add_css_class("dim-label");
+        empty_label.set_margin_top(18);
+        empty_label.set_margin_bottom(18);
+        list_box.append(&empty_label);
+
+        let scrolled = gtk4::ScrolledWindow::new();
+        scrolled.set_max_content_height(300);
+        scrolled.set_propagate_natural_height(true);
+        scrolled.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scrolled.set_child(Some(&list_box));
+        root_box.append(&scrolled);
+
+        popover.set_child(Some(&root_box));
+        button.set_popover(Some(&popover));
+
+        let entries = Rc::new(RefCell::new(Vec::new()));
+        let ui = DownloadsUi {
+            button: button.clone(),
+            popover,
+            list_box,
+            empty_label,
+            clear_btn: clear_btn.clone(),
+            entries,
+            parent_weak: parent_window.downgrade(),
+        };
+
+        let ui_for_clear = ui.downgrade();
+        let entries_strong = Rc::clone(&ui.entries);
+        clear_btn.connect_clicked(move |_| {
+            let _keep_entries_alive = &entries_strong;
+            let Some(ui) = ui_for_clear.upgrade() else {
+                return;
+            };
+            {
+                let mut entries = ui.entries.borrow_mut();
+                entries.retain(|entry| {
+                    if entry.status.get() == DownloadStatus::Active {
+                        true
+                    } else {
+                        if entry.row.parent().is_some() {
+                            ui.list_box.remove(&entry.row);
+                        }
+                        false
+                    }
+                });
+            }
+            ui.refresh_chrome();
+        });
+
+        let download_dir = resolve_downloads_dir();
+        if let Some(session) = webkit6::NetworkSession::default() {
+            let ui_weak = ui.downgrade();
+            session.connect_download_started(move |_, download| {
+                let Some(ui) = ui_weak.upgrade() else {
+                    return;
+                };
+                attach_download(&ui, download, &download_dir);
+            });
+        } else {
+            tracing::warn!("no default WebKit NetworkSession; downloads will not be tracked");
+        }
+
+        Self { button }
+    }
+
+    /// Returns the compact header bar `MenuButton` (with `folder-download-symbolic`).
+    pub fn button(&self) -> &gtk4::MenuButton {
+        &self.button
+    }
+}
+
+/// Sanitizes a server-suggested download filename to prevent path traversal,
+/// hidden dotfiles, control characters, and overlong names.
+pub fn sanitize_filename(suggested: &str) -> String {
+    let last_segment = suggested
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("");
+
+    let filtered: String = last_segment
+        .chars()
+        .filter(|ch| *ch != '\0' && !ch.is_ascii_control())
+        .collect();
+
+    let mut trimmed = filtered.as_str();
+    loop {
+        let next = trimmed.trim().trim_start_matches('.');
+        if next.len() == trimmed.len() {
+            break;
+        }
+        trimmed = next;
+    }
+
+    if trimmed.is_empty() {
+        return FALLBACK_FILENAME.to_string();
+    }
+
+    let mut result = trimmed.to_string();
+    if result.len() > MAX_FILENAME_BYTES {
+        let mut end = MAX_FILENAME_BYTES;
+        while !result.is_char_boundary(end) {
+            end -= 1;
+        }
+        result.truncate(end);
+        let trimmed_end = result.trim_end();
+        if trimmed_end.is_empty() {
+            return FALLBACK_FILENAME.to_string();
+        }
+        result.truncate(trimmed_end.len());
+    }
+
+    result
+}
+
+/// Resolves a non-colliding destination path inside `dir` for `filename`,
+/// appending ` ({n})` before the extension when needed.
+pub fn unique_destination_path(dir: &Path, filename: &str) -> PathBuf {
+    let safe_name = if filename.is_empty() {
+        FALLBACK_FILENAME
+    } else {
+        filename
+    };
+
+    let direct = dir.join(safe_name);
+    if !path_occupied(&direct) {
+        return direct;
+    }
+
+    let path = Path::new(safe_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(FALLBACK_FILENAME);
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    for n in 1..MAX_UNIQUE_ATTEMPTS {
+        let candidate_name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !path_occupied(&candidate) {
+            return candidate;
+        }
+    }
+
+    let fallback_name = match ext {
+        Some(ext) if !ext.is_empty() => format!("{stem} ({MAX_UNIQUE_ATTEMPTS}).{ext}"),
+        _ => format!("{stem} ({MAX_UNIQUE_ATTEMPTS})"),
+    };
+    dir.join(fallback_name)
+}
+
+fn path_occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn resolve_downloads_dir() -> PathBuf {
+    let preferred = UserDirs::new()
+        .and_then(|u| u.download_dir().map(Path::to_path_buf))
+        .unwrap_or_else(std::env::temp_dir);
+
+    if let Err(err) = std::fs::create_dir_all(&preferred) {
+        tracing::warn!(
+            %err,
+            path = %preferred.display(),
+            "failed to create downloads directory; falling back to temporary directory"
+        );
+        let fallback = std::env::temp_dir();
+        let _ = std::fs::create_dir_all(&fallback);
+        return fallback;
+    }
+
+    preferred
+}
+
+fn attach_download(ui: &DownloadsUi, download: &webkit6::Download, download_dir: &Path) {
+    let ui_weak = ui.downgrade();
+    let dir = download_dir.to_path_buf();
+    let row_created = Rc::new(Cell::new(false));
+
+    download.connect_decide_destination(move |dl, suggested| {
+        let safe_name = sanitize_filename(suggested);
+        let dest = unique_destination_path(&dir, &safe_name);
+        dl.set_destination(&dest.to_string_lossy());
+
+        if row_created.replace(true) {
+            return true;
+        }
+        if let Some(ui) = ui_weak.upgrade() {
+            add_download_row(&ui, dl, &safe_name, &dest);
+        }
+        true
+    });
+}
+
+fn remove_cancel_button(
+    top_row_weak: &glib::WeakRef<gtk4::Box>,
+    cancel_weak: &glib::WeakRef<gtk4::Button>,
+) {
+    if let (Some(top), Some(cancel)) = (
+        top_row_weak.upgrade(),
+        cancel_weak.upgrade().filter(|btn| btn.parent().is_some()),
+    ) {
+        top.remove(&cancel);
+    }
+}
+
+fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, dest: &Path) {
+    let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    row.set_margin_top(4);
+    row.set_margin_bottom(4);
+    row.set_margin_start(4);
+    row.set_margin_end(4);
+
+    let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+
+    let name_label = gtk4::Label::new(Some(filename));
+    name_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    name_label.set_xalign(0.0);
+    name_label.set_hexpand(true);
+    name_label.set_tooltip_text(Some(&dest.to_string_lossy()));
+
+    let cancel_btn = gtk4::Button::from_icon_name("process-stop-symbolic");
+    cancel_btn.add_css_class("flat");
+    cancel_btn.set_tooltip_text(Some("Cancel download"));
+    cancel_btn.set_valign(gtk4::Align::Center);
+
+    let open_btn = gtk4::Button::from_icon_name("folder-open-symbolic");
+    open_btn.add_css_class("flat");
+    open_btn.set_tooltip_text(Some("Open containing folder"));
+    open_btn.set_valign(gtk4::Align::Center);
+    open_btn.set_visible(false);
+
+    top_row.append(&name_label);
+    top_row.append(&cancel_btn);
+    top_row.append(&open_btn);
+
+    let progress = gtk4::ProgressBar::new();
+    progress.set_hexpand(true);
+
+    let status_label = gtk4::Label::new(Some("Downloading…"));
+    status_label.set_xalign(0.0);
+    status_label.add_css_class("dim-label");
+    status_label.add_css_class("caption");
+    status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+    row.append(&top_row);
+    row.append(&progress);
+    row.append(&status_label);
+
+    let status = Rc::new(Cell::new(DownloadStatus::Active));
+    ui.list_box.prepend(&row);
+    ui.entries.borrow_mut().push(DownloadEntry {
+        row,
+        status: Rc::clone(&status),
+    });
+    ui.refresh_chrome();
+
+    if ui.button.is_mapped() {
+        ui.popover.popup();
+    }
+
+    let dl_weak = dl.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(dl) = dl_weak.upgrade() {
+            dl.cancel();
+        }
+    });
+
+    let dest_path = dest.to_path_buf();
+    let parent_weak = ui.parent_weak.clone();
+    open_btn.connect_clicked(move |_| {
+        let file = gtk4::gio::File::for_path(&dest_path);
+        let launcher = gtk4::FileLauncher::new(Some(&file));
+        let parent = parent_weak.upgrade();
+        launcher.open_containing_folder(parent.as_ref(), gtk4::gio::Cancellable::NONE, |res| {
+            if let Err(err) = res {
+                tracing::warn!(%err, "failed to open containing folder");
+            }
+        });
+    });
+
+    let progress_weak = progress.downgrade();
+    dl.connect_estimated_progress_notify(move |dl| {
+        if let Some(bar) = progress_weak.upgrade() {
+            bar.set_fraction(dl.estimated_progress().clamp(0.0, 1.0));
+        }
+    });
+
+    let status_for_fail = Rc::clone(&status);
+    let status_label_weak = status_label.downgrade();
+    let cancel_weak = cancel_btn.downgrade();
+    let top_row_weak = top_row.downgrade();
+    let ui_weak_fail = ui.downgrade();
+    dl.connect_failed(move |_, err| {
+        if err.matches(webkit6::DownloadError::CancelledByUser) {
+            status_for_fail.set(DownloadStatus::Cancelled);
+            if let Some(lbl) = status_label_weak.upgrade() {
+                lbl.set_text("Cancelled");
+            }
+        } else {
+            status_for_fail.set(DownloadStatus::Failed);
+            if let Some(lbl) = status_label_weak.upgrade() {
+                lbl.set_text(&format!("Failed: {}", err.message()));
+            }
+        }
+        remove_cancel_button(&top_row_weak, &cancel_weak);
+        if let Some(ui) = ui_weak_fail.upgrade() {
+            ui.refresh_chrome();
+        }
+    });
+
+    let status_for_done = Rc::clone(&status);
+    let status_label_weak = status_label.downgrade();
+    let progress_weak = progress.downgrade();
+    let cancel_weak = cancel_btn.downgrade();
+    let open_weak = open_btn.downgrade();
+    let top_row_weak = top_row.downgrade();
+    let ui_weak_done = ui.downgrade();
+    dl.connect_finished(move |_| {
+        remove_cancel_button(&top_row_weak, &cancel_weak);
+        if status_for_done.get() == DownloadStatus::Active {
+            status_for_done.set(DownloadStatus::Complete);
+            if let Some(bar) = progress_weak.upgrade() {
+                bar.set_fraction(1.0);
+            }
+            if let Some(lbl) = status_label_weak.upgrade() {
+                lbl.set_text("Complete");
+            }
+            if let Some(open) = open_weak.upgrade() {
+                open.set_visible(true);
+            }
+        }
+        if let Some(ui) = ui_weak_done.upgrade() {
+            ui.refresh_chrome();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn create_temp_test_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cavatina-downloads-test-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn sanitize_filename_handles_traversal_and_hidden_files() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename("C:\\evil\\file.exe"), "file.exe");
+        assert_eq!(sanitize_filename(".bashrc"), "bashrc");
+        assert_eq!(sanitize_filename("..."), "download");
+        assert_eq!(sanitize_filename(""), "download");
+        assert_eq!(sanitize_filename("archive.tar.gz"), "archive.tar.gz");
+    }
+
+    #[test]
+    fn sanitize_filename_strips_control_chars_and_caps_length() {
+        assert_eq!(
+            sanitize_filename("dir/\0\x1f  ..secret.txt  "),
+            "secret.txt"
+        );
+
+        let long_ascii = "a".repeat(250);
+        let sanitized = sanitize_filename(&long_ascii);
+        assert_eq!(sanitized.len(), MAX_FILENAME_BYTES);
+
+        let long_utf8 = "é".repeat(120);
+        let sanitized_utf8 = sanitize_filename(&long_utf8);
+        assert!(sanitized_utf8.len() <= MAX_FILENAME_BYTES);
+        assert!(std::str::from_utf8(sanitized_utf8.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn unique_destination_path_deduplicates_existing_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = create_temp_test_dir()?;
+
+        let first = unique_destination_path(&dir, "report.pdf");
+        assert_eq!(first, dir.join("report.pdf"));
+        std::fs::write(&first, b"first")?;
+
+        let second = unique_destination_path(&dir, "report.pdf");
+        assert_eq!(second, dir.join("report (1).pdf"));
+        std::fs::write(&second, b"second")?;
+
+        let third = unique_destination_path(&dir, "report.pdf");
+        assert_eq!(third, dir.join("report (2).pdf"));
+
+        let no_ext_first = unique_destination_path(&dir, "README");
+        assert_eq!(no_ext_first, dir.join("README"));
+        std::fs::write(&no_ext_first, b"readme")?;
+
+        let no_ext_second = unique_destination_path(&dir, "README");
+        assert_eq!(no_ext_second, dir.join("README (1)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

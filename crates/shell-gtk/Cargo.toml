@@ -12,7 +12,9 @@ name = "cavatina"
 path = "src/main.rs"
 
 [dependencies]
+async-channel.workspace = true
 browser-core = { path = "../browser-core" }
+directories.workspace = true
 getrandom.workspace = true
 passkey-bridge = { path = "../passkey-bridge" }
 gtk4.workspace = true

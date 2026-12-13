@@ -14,6 +14,7 @@ authors = ["Rati Iamsopha <titanmaru>"]
 repository = "https://github.com/titanmaru/cavatina"
 
 [workspace.dependencies]
+adblock = { version = "0.13.7", features = ["content-blocking"] }
 async-channel = "2.5"
 base64 = "0.22"
 directories = "6.0"
@@ -30,6 +31,7 @@ tokio = { version = "1.47", features = ["rt", "rt-multi-thread", "sync", "time",
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "gzip"] }
 url = "2.5"
 webauthn-authenticator-rs = { version = "0.6.3", features = ["cable"] }
 webauthn-rs-proto = { version = "0.6.3", features = ["origin"] }

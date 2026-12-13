@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::adblock_ui::AdblockManager;
 use adw::prelude::*;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -31,14 +32,22 @@ impl ActiveCeremony {
     }
 }
 
-/// Creates a `WebView` with Cavatina's hardened native Rust WebAuthn caBLEv2 bridge attached.
-pub fn create_webauthn_webview(parent_window: &adw::ApplicationWindow) -> webkit6::WebView {
+/// Creates a `WebView` with Cavatina's hardened native Rust WebAuthn caBLEv2 bridge
+/// and adblock content filters attached.
+pub fn create_webauthn_webview(
+    parent_window: &adw::ApplicationWindow,
+    adblock: &AdblockManager,
+) -> webkit6::WebView {
+    let ucm = webkit6::UserContentManager::new();
+    adblock.attach(&ucm);
+
     let Some(bridge_token) = generate_bridge_token() else {
         tracing::error!("OS CSPRNG unavailable; WebAuthn bridge disabled for this tab");
-        return webkit6::WebView::new();
+        return webkit6::WebView::builder()
+            .user_content_manager(&ucm)
+            .build();
     };
 
-    let ucm = webkit6::UserContentManager::new();
     let shim_source = WEBAUTHN_SHIM_TEMPLATE.replace("{{BRIDGE_TOKEN}}", &bridge_token);
 
     let shim = webkit6::UserScript::new(

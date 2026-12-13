@@ -24,3 +24,26 @@ entry.cavatina-omnibox:focus-within {
 entry.cavatina-omnibox placeholder {
     color: alpha(@window_fg_color, 0.45);
 }
+
+.cavatina-hover-pill {
+    margin: 0 0 8px 8px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-family: monospace;
+    font-size: 11.5px;
+    background-color: alpha(@window_bg_color, 0.94);
+    color: alpha(@window_fg_color, 0.88);
+    border: 1px solid alpha(@window_fg_color, 0.14);
+}
+
+.cavatina-find-bar {
+    border-bottom: 1px solid alpha(@window_fg_color, 0.10);
+}
+
+.cavatina-shield-active {
+    color: @accent_color;
+}
+
+.cavatina-downloads-popover {
+    padding: 8px;
+}

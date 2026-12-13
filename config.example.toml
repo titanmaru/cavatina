@@ -14,6 +14,15 @@ hibernation_timeout_secs = 900
 # When true, Cavatina logs a reminder to launch with WEBKIT_DISABLE_DMABUF_RENDERER=1.
 disable_dmabuf = false
 
+# Enable built-in ad & tracker content blocking (compiled into WebKitUserContentFilterStore).
+adblock_enabled = true
+
+# HTTPS Adblock Plus filter list URLs refreshed in the background (cached locally).
+adblock_list_urls = [
+  "https://easylist.to/easylist/easylist.txt",
+  "https://easylist.to/easylist/easyprivacy.txt",
+]
+
 # Classic-Opera bang keyword search templates.
 # Example usage in the omnibox: `rs reqwest` or `gh libadwaita`
 [bangs]

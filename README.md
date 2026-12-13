@@ -23,12 +23,14 @@ Implemented today:
 - **Classic-Opera keyword bangs** (`g`, `gh`, `rs`, `crates`, `mdn`, `ddg`) customizable via TOML
 - **Developer & navigation essentials** — Built-in WebKit Developer Tools (`F12`), history recording, and keyboard shortcuts (`Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Shift+O`, `Ctrl+L`, `Ctrl+R` / `F5`, `Alt+Left` / `Alt+Right`)
 - **Native iPhone / mobile passkeys (caBLEv2)** — Built-in WebAuthn QR modal + BlueZ BLE proximity + Face ID confirmation with per-tab cryptographic token isolation and Public Suffix List `rpId` enforcement
+- **Built-in Ad & Tracker Blocker** — `adblock-rust` compiles EasyList/EasyPrivacy into WebKit's native binary `WebKitUserContentFilterStore` (zero-IPC blocking + header shield toggle)
+- **Daily-driver ergonomics** — Classic bottom-left hover URL preview pill, `target="_blank"` & middle-click new tabs, Find-in-Page (`Ctrl+F` / `Ctrl+G` / `F3`), and Downloads popover with safe filename sanitization and open-folder launcher
 - **Strict Rust hygiene** — Edition 2024 with `forbid(unsafe_code)` and `deny(clippy::unwrap_used, clippy::expect_used)`
 
 ## Roadmap (Planned)
 
-- **M2–M3**: `adblock-rust` → `WebKitUserContentFilterStore` ad/tracker blocking, `Ctrl+K` command/tab/history palette, `F4` collapsible side panel, live idle tab hibernation, and session restore
-- **M4**: Downloads popover, per-origin permissions & zoom, ephemeral private windows, and `.desktop` launcher
+- **M3**: Session restore, `Ctrl+D` bookmark/Speed Dial toggle, `Ctrl+K` quick switcher (tabs + bookmarks + history + commands), Private/Incognito window (`Ctrl+Shift+N`), and live idle tab hibernation
+- **M4**: Custom logo, `.desktop` launcher & `.deb` packaging (`cargo-deb`), per-origin permissions banner, and TLS error page
 - **Future**: Optional `shell-cef` backend for Widevine DRM and full Blink parity
 
 ## Prerequisites
@@ -91,6 +93,7 @@ cp config.example.toml ~/.config/cavatina/config.toml
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+L` | Focus omnibox |
+| `Ctrl+F` | Find in page (`Ctrl+G`/`F3` next, `Ctrl+Shift+G`/`Shift+F3` previous, `Esc` close) |
 | `Ctrl+T` | New tab (Speed Dial) |
 | `Ctrl+W` | Close current tab |
 | `Ctrl+Shift+T` | Reopen last closed tab |

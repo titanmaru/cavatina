@@ -1,3 +1,7 @@
+mod adblock_ui;
+mod downloads;
+mod find_bar;
+mod hover_pill;
 mod webauthn;
 mod window;
 
