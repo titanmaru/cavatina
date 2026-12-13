@@ -47,6 +47,8 @@ jobs:
             git \
             build-essential \
             pkg-config \
+            libdbus-1-dev \
+            libssl-dev \
             libgtk-4-dev \
             libadwaita-1-dev \
             libwebkitgtk-6.0-dev

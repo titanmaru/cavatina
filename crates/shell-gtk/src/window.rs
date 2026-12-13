@@ -16,6 +16,7 @@ const DEFAULT_HEIGHT: i32 = 820;
 
 #[derive(Clone)]
 struct UiRefs {
+    window: adw::ApplicationWindow,
     tab_view: adw::TabView,
     overview: adw::TabOverview,
     omnibox: gtk4::Entry,
@@ -26,9 +27,16 @@ struct UiRefs {
     storage: Rc<Storage>,
 }
 
+#[derive(Clone)]
+struct TabEntry {
+    tab_page: adw::TabPage,
+    webview: webkit6::WebView,
+    trusted_uri: Rc<RefCell<Option<String>>>,
+}
+
 struct BrowserState {
     workspace_manager: WorkspaceManager,
-    pages: HashMap<TabId, (adw::TabPage, webkit6::WebView)>,
+    pages: HashMap<TabId, TabEntry>,
     page_to_tab: HashMap<adw::TabPage, TabId>,
 }
 
@@ -118,6 +126,7 @@ pub fn build_window(
     window.set_content(Some(&overview));
 
     let ui = UiRefs {
+        window: window.clone(),
         tab_view,
         overview,
         omnibox,
@@ -154,6 +163,11 @@ fn register_cavatina_scheme(storage: &Rc<Storage>) {
         return;
     };
 
+    if let Some(sec) = context.security_manager() {
+        sec.register_uri_scheme_as_display_isolated("cavatina");
+        sec.register_uri_scheme_as_no_access("cavatina");
+    }
+
     let storage = Rc::clone(storage);
     context.register_uri_scheme("cavatina", move |request| {
         let uri = request.uri().map(|u| u.to_string()).unwrap_or_default();
@@ -180,27 +194,34 @@ fn render_speed_dial_html(storage: &Storage) -> String {
         }
     };
 
-    let cards = if bookmarks.is_empty() {
+    let mut out = String::new();
+    for bookmark in bookmarks {
+        let Ok(parsed) = url::Url::parse(&bookmark.url) else {
+            continue;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            continue;
+        }
+        let escaped_url = escape_html(&bookmark.url);
+        let title_source = if bookmark.title.trim().is_empty() {
+            extract_domain(&bookmark.url)
+        } else {
+            bookmark.title.as_str()
+        };
+        let escaped_title = escape_html(title_source);
+        let escaped_domain = escape_html(extract_domain(&bookmark.url));
+        out.push_str("<a class=\"card\" href=\"");
+        out.push_str(&escaped_url);
+        out.push_str("\"><div class=\"card-title\">");
+        out.push_str(&escaped_title);
+        out.push_str("</div><div class=\"card-domain\">");
+        out.push_str(&escaped_domain);
+        out.push_str("</div></a>");
+    }
+
+    let cards = if out.is_empty() {
         String::from("<p class=\"empty\">No speed dial bookmarks yet.</p>")
     } else {
-        let mut out = String::new();
-        for bookmark in bookmarks {
-            let escaped_url = escape_html(&bookmark.url);
-            let title_source = if bookmark.title.trim().is_empty() {
-                extract_domain(&bookmark.url)
-            } else {
-                bookmark.title.as_str()
-            };
-            let escaped_title = escape_html(title_source);
-            let escaped_domain = escape_html(extract_domain(&bookmark.url));
-            out.push_str("<a class=\"card\" href=\"");
-            out.push_str(&escaped_url);
-            out.push_str("\"><div class=\"card-title\">");
-            out.push_str(&escaped_title);
-            out.push_str("</div><div class=\"card-domain\">");
-            out.push_str(&escaped_domain);
-            out.push_str("</div></a>");
-        }
         out
     };
 
@@ -210,7 +231,9 @@ fn render_speed_dial_html(storage: &Storage) -> String {
 fn render_not_found_html(uri: &str) -> String {
     let escaped = escape_html(uri);
     format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Not Found</title></head>\
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\
+         <title>Not Found</title></head>\
          <body style=\"font-family:sans-serif;padding:2rem;\">\
          <h1>Unknown internal page</h1><p><code>{escaped}</code></p></body></html>"
     )
@@ -239,7 +262,7 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
                     .find(|t| t.id == tab_id)
                     .map(|t| t.url.clone())
                     .unwrap_or_default();
-                let webview = st.pages.get(&tab_id).map(|(_, wv)| wv.clone());
+                let webview = st.pages.get(&tab_id).map(|entry| entry.webview.clone());
                 (url, webview)
             };
 
@@ -369,15 +392,15 @@ fn wire_nav_controls(
                         st.pages
                             .get(&tab_id)
                             .cloned()
-                            .map(|(tab_page, view)| (tab_page, view, title))
+                            .map(|handles| (handles, title))
                     })
                 };
 
-                if let Some((tab_page, view, title)) = active_pair {
-                    tab_page.set_title(&title);
+                if let Some((handles, title)) = active_pair {
+                    handles.tab_page.set_title(&title);
                     entry.set_text(&target);
-                    view.load_uri(&target);
-                    view.grab_focus();
+                    load_trusted_uri(&handles.webview, &handles.trusted_uri, &target);
+                    handles.webview.grab_focus();
                     return;
                 }
             }
@@ -517,29 +540,38 @@ fn attach_tab_page(
     initial_title: &str,
     focus_bar: bool,
 ) -> adw::TabPage {
-    let webview = webkit6::WebView::new();
+    let webview = crate::webauthn::create_webauthn_webview(&ui.window);
     webview.set_vexpand(true);
     webview.set_hexpand(true);
 
     if let Some(settings) = webkit6::prelude::WebViewExt::settings(&webview) {
         settings.set_enable_developer_extras(true);
+        settings.set_javascript_can_open_windows_automatically(false);
     }
 
+    let trusted_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let tab_page = ui.tab_view.append(&webview);
     tab_page.set_title(initial_title);
 
     {
         let mut st = state.borrow_mut();
-        st.pages.insert(tab_id, (tab_page.clone(), webview.clone()));
+        st.pages.insert(
+            tab_id,
+            TabEntry {
+                tab_page: tab_page.clone(),
+                webview: webview.clone(),
+                trusted_uri: Rc::clone(&trusted_uri),
+            },
+        );
         st.page_to_tab.insert(tab_page.clone(), tab_id);
     }
 
-    connect_webview_signals(tab_id, &tab_page, &webview, state, ui);
+    connect_webview_signals(tab_id, &tab_page, &webview, &trusted_uri, state, ui);
 
     ui.tab_view.set_selected_page(&tab_page);
     ui.omnibox.set_text(url);
     sync_nav_buttons(&webview, ui);
-    webview.load_uri(url);
+    load_trusted_uri(&webview, &trusted_uri, url);
 
     if focus_bar {
         focus_omnibox(ui);
@@ -548,13 +580,84 @@ fn attach_tab_page(
     tab_page
 }
 
+fn load_trusted_uri(
+    webview: &webkit6::WebView,
+    trusted_uri: &Rc<RefCell<Option<String>>>,
+    uri: &str,
+) {
+    *trusted_uri.borrow_mut() = Some(uri.to_owned());
+    webview.load_uri(uri);
+}
+
+fn is_allowed_web_navigation_uri(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" | "blob" => true,
+        "about" => {
+            parsed.path().eq_ignore_ascii_case("blank")
+                || parsed.path().eq_ignore_ascii_case("srcdoc")
+        }
+        _ => false,
+    }
+}
+
 fn connect_webview_signals(
     tab_id: TabId,
     tab_page: &adw::TabPage,
     webview: &webkit6::WebView,
+    trusted_uri: &Rc<RefCell<Option<String>>>,
     state: &Rc<RefCell<BrowserState>>,
     ui: &UiRefs,
 ) {
+    {
+        let trusted_uri = Rc::clone(trusted_uri);
+        webview.connect_decide_policy(move |_view, decision, decision_type| {
+            if decision_type != webkit6::PolicyDecisionType::NavigationAction
+                && decision_type != webkit6::PolicyDecisionType::NewWindowAction
+            {
+                return false;
+            }
+
+            let Some(nav_action) = decision
+                .downcast_ref::<webkit6::NavigationPolicyDecision>()
+                .and_then(|nav| nav.navigation_action())
+            else {
+                return false;
+            };
+            let Some(uri) = nav_action
+                .request()
+                .and_then(|req| req.uri())
+                .map(|u| u.to_string())
+            else {
+                return false;
+            };
+
+            let is_trusted = {
+                let mut slot = trusted_uri.borrow_mut();
+                if slot.as_deref().is_some_and(|expected| {
+                    expected.trim_end_matches('/') == uri.trim_end_matches('/')
+                }) {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            let is_history_internal = nav_action.navigation_type()
+                == webkit6::NavigationType::BackForward
+                && uri.starts_with("cavatina://");
+
+            if is_trusted || is_history_internal || is_allowed_web_navigation_uri(&uri) {
+                return false;
+            }
+
+            tracing::warn!(%uri, "blocked untrusted navigation scheme");
+            decision.ignore();
+            true
+        });
+    }
     {
         let state = Rc::clone(state);
         let ui = ui.clone();
@@ -641,7 +744,7 @@ fn active_webview(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) -> Option<webk
     let page = ui.tab_view.selected_page()?;
     let st = state.borrow();
     let tab_id = st.page_to_tab.get(&page)?;
-    st.pages.get(tab_id).map(|(_, view)| view.clone())
+    st.pages.get(tab_id).map(|entry| entry.webview.clone())
 }
 
 fn focus_omnibox(ui: &UiRefs) {
@@ -697,4 +800,70 @@ fn escape_html(input: &str) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_web_navigation_uris_enforce_scheme_allowlist() {
+        for allowed in [
+            "https://webauthn.io",
+            "http://localhost:3000/api",
+            "blob:https://example.com/123",
+            "about:blank",
+            "about:srcdoc",
+        ] {
+            assert!(
+                is_allowed_web_navigation_uri(allowed),
+                "expected URI to be allowed: {allowed}"
+            );
+        }
+
+        for blocked in [
+            "cavatina://speeddial",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "mailto:test@example.com",
+            "about:config",
+            "",
+        ] {
+            assert!(
+                !is_allowed_web_navigation_uri(blocked),
+                "expected URI to be blocked: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_speed_dial_html_filters_unsafe_schemes_escapes_html_and_sets_csp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Storage::open_in_memory()?;
+        storage.add_bookmark("<script>\"&'test</script>", "https://example.com", "", true)?;
+        storage.add_bookmark("Blocked JS", "javascript:alert(1)", "", true)?;
+        storage.add_bookmark("Blocked Data", "data:text/html,hi", "", true)?;
+
+        let html = render_speed_dial_html(&storage);
+
+        assert!(html.contains(r#"<meta http-equiv="Content-Security-Policy""#));
+        assert!(html.contains("default-src 'none'"));
+        assert!(html.contains(r#"href="https://example.com""#));
+        assert!(html.contains("&lt;script&gt;&quot;&amp;&#39;test&lt;/script&gt;"));
+        assert!(!html.contains("javascript:"));
+        assert!(!html.contains("data:text/html"));
+        assert!(!html.contains("<script>"));
+        Ok(())
+    }
+
+    #[test]
+    fn render_not_found_html_escapes_uri_and_sets_csp() {
+        let html = render_not_found_html("cavatina://<img src=x onerror=alert(1)>");
+
+        assert!(html.contains(r#"<meta http-equiv="Content-Security-Policy""#));
+        assert!(html.contains("default-src 'none'"));
+        assert!(html.contains("&lt;img"));
+        assert!(!html.contains("<img"));
+    }
 }

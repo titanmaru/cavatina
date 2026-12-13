@@ -92,13 +92,58 @@ impl Config {
 
     /// Serializes configuration as pretty TOML and writes it to `path`, creating parent directories as needed.
     pub fn save(&self, path: &Path) -> crate::Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_private_parent_dir(path)?;
         let encoded = toml::to_string_pretty(self)?;
         std::fs::write(path, encoded)?;
+        set_private_file_permissions(path)?;
         Ok(())
     }
+}
+
+fn ensure_private_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut created_dirs = Vec::new();
+        let mut current = Some(parent);
+        while let Some(dir) = current {
+            if dir.exists() {
+                break;
+            }
+            created_dirs.push(dir.to_path_buf());
+            current = dir.parent().filter(|p| !p.as_os_str().is_empty());
+        }
+
+        std::fs::create_dir_all(parent)?;
+        for dir in created_dirs {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    Ok(())
+}
+
+fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -218,6 +263,24 @@ hibernation_timeout_secs = 420
         );
         assert!(config_path.to_string_lossy().contains("cavatina"));
         assert!(data_dir.to_string_lossy().contains("cavatina"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_enforces_private_file_permissions() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("private");
+        let path = parent.join("config.toml");
+        Config::default().save(&path)?;
+
+        let dir_mode = std::fs::metadata(&parent)?.permissions().mode();
+        assert_eq!(dir_mode & 0o077, 0);
+
+        let file_mode = std::fs::metadata(&path)?.permissions().mode();
+        assert_eq!(file_mode & 0o077, 0);
         Ok(())
     }
 }

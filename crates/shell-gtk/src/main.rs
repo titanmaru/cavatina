@@ -1,3 +1,4 @@
+mod webauthn;
 mod window;
 
 use std::cell::RefCell;

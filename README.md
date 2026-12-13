@@ -11,7 +11,8 @@ Cavatina separates browser logic from the platform UI and rendering engine acros
   - Bundled SQLite storage (`~/.local/share/cavatina/browser.db`) with idempotent migrations for bookmarks, history, site preferences, and sessions
   - Multi-workspace and tab state machine (pinning, closed-tab stack, idle hibernation scheduler)
   - Omnibox URL, domain, and classic-Opera bang resolver with fuzzy suggestion ranking
-- **`crates/shell-gtk`** — Thin native GTK4 + `libadwaita` (`AdwTabView`, `AdwTabBar`, `AdwTabOverview`) + WebKitGTK 6.0 Wayland shell (~5.2 MB release binary). Keeping `browser-core` decoupled makes it possible to add an alternative Chromium/CEF shell (`shell-cef`) in the future without rewriting core browser logic.
+- **`crates/passkey-bridge`** — Pure-Rust WebAuthn hybrid transport (`caBLEv2`) engine using BlueZ BLE proximity, encrypted P-256 Noise WebSocket tunnel, W3C origin/PSL `rpId` validation, and QR matrix encoding (zero `/dev/uhid` or external daemon required).
+- **`crates/shell-gtk`** — Thin native GTK4 + `libadwaita` (`AdwTabView`, `AdwTabBar`, `AdwTabOverview`) + WebKitGTK 6.0 Wayland shell with an authenticated WebAuthn Promise bridge and native `AdwDialog` QR modal. Keeping `browser-core` and `passkey-bridge` decoupled makes it possible to add an alternative Chromium/CEF shell (`shell-cef`) in the future without rewriting core logic.
 
 ## Features (v0.1)
 
@@ -21,11 +22,11 @@ Implemented today:
 - **Instant local Speed Dial** (`cavatina://speeddial`) backed by SQLite
 - **Classic-Opera keyword bangs** (`g`, `gh`, `rs`, `crates`, `mdn`, `ddg`) customizable via TOML
 - **Developer & navigation essentials** — Built-in WebKit Developer Tools (`F12`), history recording, and keyboard shortcuts (`Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Shift+O`, `Ctrl+L`, `Ctrl+R` / `F5`, `Alt+Left` / `Alt+Right`)
+- **Native iPhone / mobile passkeys (caBLEv2)** — Built-in WebAuthn QR modal + BlueZ BLE proximity + Face ID confirmation with per-tab cryptographic token isolation and Public Suffix List `rpId` enforcement
 - **Strict Rust hygiene** — Edition 2024 with `forbid(unsafe_code)` and `deny(clippy::unwrap_used, clippy::expect_used)`
 
 ## Roadmap (Planned)
 
-- **M1**: iPhone / mobile passkey login via standalone Rust caBLEv2 + `/dev/uhid` bridge
 - **M2–M3**: `adblock-rust` → `WebKitUserContentFilterStore` ad/tracker blocking, `Ctrl+K` command/tab/history palette, `F4` collapsible side panel, live idle tab hibernation, and session restore
 - **M4**: Downloads popover, per-origin permissions & zoom, ephemeral private windows, and `.desktop` launcher
 - **Future**: Optional `shell-cef` backend for Widevine DRM and full Blink parity
@@ -35,7 +36,7 @@ Implemented today:
 On Ubuntu 26.04 or compatible Debian-based distributions:
 
 ```bash
-sudo apt install -y libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev gstreamer1.0-plugins-bad
+sudo apt install -y libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libdbus-1-dev libssl-dev gstreamer1.0-plugins-bad
 ```
 
 Ensure a Rust toolchain (edition 2024) is installed via [rustup](https://rustup.rs/). [`just`](https://github.com/casey/just) and [`cargo-nextest`](https://nexte.st/) are optional task-runner conveniences.
