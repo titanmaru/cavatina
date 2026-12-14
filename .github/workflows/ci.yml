@@ -51,15 +51,18 @@ jobs:
             libssl-dev \
             libgtk-4-dev \
             libadwaita-1-dev \
-            libwebkitgtk-6.0-dev
+            libwebkitgtk-6.0-dev \
+            desktop-file-utils
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rm -rf /var/lib/apt/lists/*
 
       - uses: actions/checkout@v4
 
-      - name: Verify GTK / libadwaita / WebKitGTK headers
-        run: pkg-config --modversion gtk4 libadwaita-1 webkitgtk-6.0
+      - name: Verify GTK / libadwaita / WebKitGTK headers & desktop entry
+        run: |
+          pkg-config --modversion gtk4 libadwaita-1 webkitgtk-6.0
+          desktop-file-validate assets/dev.titanmaru.Cavatina.desktop
 
       - name: Clippy (workspace)
         run: cargo clippy --all-targets -- -D warnings
