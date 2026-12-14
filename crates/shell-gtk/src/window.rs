@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -73,6 +73,7 @@ struct NormalWindowRecord {
     id: u64,
     window: gtk4::glib::WeakRef<adw::ApplicationWindow>,
     state: Rc<RefCell<BrowserState>>,
+    opener: WindowUrlOpener,
 }
 
 /// Coordinates multi-window session snapshots, crash recovery state, and shared
@@ -147,6 +148,7 @@ impl SessionCoordinator {
         &self,
         window: &adw::ApplicationWindow,
         state: &Rc<RefCell<BrowserState>>,
+        opener: WindowUrlOpener,
     ) -> u64 {
         let id = self.next_window_id.get();
         self.next_window_id.set(id.saturating_add(1));
@@ -154,8 +156,62 @@ impl SessionCoordinator {
             id,
             window: window.downgrade(),
             state: Rc::clone(state),
+            opener,
         });
         id
+    }
+
+    /// Returns `true` if at least one live Normal window is currently open.
+    pub fn has_live_normal_window(&self) -> bool {
+        let mut records = self.normal_windows.borrow_mut();
+        records.retain(|rec| rec.window.upgrade().is_some());
+        !records.is_empty()
+    }
+
+    /// Presents the currently active (or most recent live) Normal window, returning `true`
+    /// if one was found. Never focuses a Private window.
+    pub fn focus_active_normal_window(&self) -> bool {
+        let target = {
+            let mut records = self.normal_windows.borrow_mut();
+            records.retain(|rec| rec.window.upgrade().is_some());
+            records
+                .iter()
+                .filter_map(|rec| rec.window.upgrade())
+                .find(|win| win.is_active())
+                .or_else(|| records.iter().rev().find_map(|rec| rec.window.upgrade()))
+        };
+        if let Some(win) = target {
+            win.present();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Opens an external `http`/`https` URI in the active (or most recent live) Normal window.
+    /// Returns `false` if no live Normal window is open.
+    pub fn open_url_in_normal_window(&self, url: &str) -> bool {
+        let target = {
+            let mut records = self.normal_windows.borrow_mut();
+            records.retain(|rec| rec.window.upgrade().is_some());
+            records
+                .iter()
+                .filter_map(|rec| Some((rec.window.upgrade()?, rec.opener.clone())))
+                .find(|(win, _)| win.is_active())
+                .or_else(|| {
+                    records
+                        .iter()
+                        .rev()
+                        .find_map(|rec| Some((rec.window.upgrade()?, rec.opener.clone())))
+                })
+        };
+        if let Some((win, opener)) = target {
+            opener.open_tab(url);
+            win.present();
+            true
+        } else {
+            false
+        }
     }
 
     fn persist_all_normal_windows(&self) {
@@ -186,7 +242,19 @@ impl SessionCoordinator {
             let Ok(st) = state.try_borrow() else {
                 continue;
             };
-            let ws = st.workspace_manager.active_workspace().clone();
+            let recovery_ids: HashSet<TabId> = st
+                .pages
+                .iter()
+                .filter(|(_, entry)| entry.is_recovery.get())
+                .map(|(id, _)| *id)
+                .collect();
+            let ws = workspace_without_recovery_tabs(
+                st.workspace_manager.active_workspace(),
+                &recovery_ids,
+            );
+            if ws.tabs.is_empty() {
+                continue;
+            }
             let width = win.width();
             let height = win.height();
             let dims = if width > 0 && height > 0 {
@@ -676,8 +744,20 @@ fn build_window_with_startup(
         session_coord: Rc::clone(&session_coord),
     };
 
+    let opener = {
+        let state_for_open = Rc::clone(&state);
+        let ui_for_open = ui.clone();
+        WindowUrlOpener {
+            open_fn: Rc::new(move |url: &str| {
+                if is_allowed_external_open_uri(url) {
+                    open_new_tab(&state_for_open, &ui_for_open, url, false);
+                }
+            }),
+        }
+    };
+
     let normal_window_id = if !is_private {
-        Some(session_coord.register_normal_window(&window, &state))
+        Some(session_coord.register_normal_window(&window, &state, opener.clone()))
     } else {
         None
     };
@@ -726,18 +806,6 @@ fn build_window_with_startup(
             open_new_tab(&state, &ui, &initial_url, false);
         }
     }
-
-    let opener = {
-        let state_for_open = Rc::clone(&state);
-        let ui_for_open = ui.clone();
-        WindowUrlOpener {
-            open_fn: Rc::new(move |url: &str| {
-                if is_allowed_external_open_uri(url) {
-                    open_new_tab(&state_for_open, &ui_for_open, url, false);
-                }
-            }),
-        }
-    };
 
     (window, opener)
 }
@@ -1101,6 +1169,24 @@ fn attach_recovery_page(
     ui.bookmark_btn.sync_for_url(SPEED_DIAL_URL);
     ui.back_btn.set_sensitive(false);
     ui.forward_btn.set_sensitive(false);
+}
+
+fn workspace_without_recovery_tabs(
+    ws: &browser_core::Workspace,
+    recovery_ids: &HashSet<TabId>,
+) -> browser_core::Workspace {
+    let mut filtered = ws.clone();
+    if recovery_ids.is_empty() {
+        return filtered;
+    }
+    filtered.tabs.retain(|tab| !recovery_ids.contains(&tab.id));
+    if filtered
+        .active_tab
+        .is_some_and(|id| recovery_ids.contains(&id))
+    {
+        filtered.active_tab = filtered.tabs.first().map(|t| t.id);
+    }
+    filtered
 }
 
 fn can_replace_single_blank_tab(
@@ -3049,5 +3135,21 @@ mod tests {
         coord.mark_clean_shutdown();
         assert!(storage.was_clean_exit()?);
         Ok(())
+    }
+
+    #[test]
+    fn workspace_without_recovery_tabs_excludes_placeholder_and_fixes_active_tab() {
+        let mut mgr = WorkspaceManager::new();
+        let rec_id = mgr.open_tab(SPEED_DIAL_URL, "Restore Session", 10);
+        let real_id = mgr.open_tab("https://github.com", "GitHub", 20);
+        let _ = mgr.activate_tab(rec_id, 30);
+
+        let mut recovery_ids = HashSet::new();
+        recovery_ids.insert(rec_id);
+
+        let filtered = workspace_without_recovery_tabs(mgr.active_workspace(), &recovery_ids);
+        assert_eq!(filtered.tabs.len(), 1);
+        assert_eq!(filtered.tabs[0].id, real_id);
+        assert_eq!(filtered.active_tab, Some(real_id));
     }
 }

@@ -209,7 +209,7 @@ impl SidePanel {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if let Err(err) = inner.storage.clear_history() {
+            if let Err(err) = inner.storage.clear_history_and_last_session() {
                 tracing::warn!(%err, "failed to clear history from side panel");
             }
             Self { inner }.refresh();

@@ -17,6 +17,7 @@ pub struct AddressSuggestion {
     pub url: String,
     pub is_bookmark: bool,
     pub is_history: bool,
+    pub history_id: Option<i64>,
 }
 
 fn is_unsafe_display_char(ch: char) -> bool {
@@ -72,10 +73,10 @@ pub fn build_omnibox_suggestions(
         .map(|bm| bm.url.as_str())
         .collect();
 
-    let history_urls: HashSet<&str> = history
+    let history_ids_by_url: HashMap<&str, i64> = history
         .iter()
         .filter(|h| is_safe_http_url(&h.url))
-        .map(|h| h.url.as_str())
+        .map(|h| (h.url.as_str(), h.id))
         .collect();
 
     let mut seen_urls: HashSet<&str> = HashSet::new();
@@ -104,6 +105,7 @@ pub fn build_omnibox_suggestions(
                 url: clean_url,
                 is_bookmark,
                 is_history: true,
+                history_id: Some(entry.id),
             });
         candidates.push(suggestion);
     }
@@ -114,7 +116,8 @@ pub fn build_omnibox_suggestions(
         }
         let clean_title = sanitize_display(&bm.title);
         let clean_url = sanitize_display(&bm.url);
-        let is_history = history_urls.contains(bm.url.as_str());
+        let history_id = history_ids_by_url.get(bm.url.as_str()).copied();
+        let is_history = history_id.is_some();
         let suggestion = OmniboxSuggestion {
             title: clean_title.clone(),
             url: bm.url.clone(),
@@ -129,6 +132,7 @@ pub fn build_omnibox_suggestions(
                 url: clean_url,
                 is_bookmark: true,
                 is_history,
+                history_id,
             });
         candidates.push(suggestion);
     }
@@ -287,7 +291,7 @@ impl OmniboxAutocomplete {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                if let Err(err) = inner.storage.clear_history() {
+                if let Err(err) = inner.storage.clear_history_and_last_session() {
                     tracing::warn!(%err, "failed to clear history from omnibox dropdown");
                 }
                 Self { inner }.refresh_suggestions();
@@ -522,7 +526,7 @@ impl OmniboxAutocomplete {
         hbox.append(&icon);
         hbox.append(&text_box);
 
-        if item.is_history {
+        if let Some(history_id) = item.history_id {
             let remove_btn = gtk4::Button::from_icon_name("window-close-symbolic");
             remove_btn.add_css_class("flat");
             remove_btn.add_css_class("circular");
@@ -530,13 +534,12 @@ impl OmniboxAutocomplete {
             remove_btn.set_can_focus(false);
             remove_btn.set_tooltip_text(Some("Remove from history"));
 
-            let target_url = item.url.clone();
             let weak = Rc::downgrade(&self.inner);
             remove_btn.connect_clicked(move |_| {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                if let Err(err) = inner.storage.delete_history_by_url(&target_url) {
+                if let Err(err) = inner.storage.delete_history_entry(history_id) {
                     tracing::warn!(%err, "failed to delete history entry from omnibox");
                 }
                 Self { inner }.refresh_suggestions();
@@ -630,5 +633,20 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].url, "https://safe.example/path");
         assert_eq!(out[0].title, "SafeSite");
+        assert_eq!(out[0].history_id, Some(2));
+    }
+
+    #[test]
+    fn suggestion_carries_exact_history_id_even_when_display_url_is_sanitized() {
+        let history = vec![sample_history(
+            42,
+            "Example",
+            "https://example.com/\u{202E}docs",
+            5,
+        )];
+        let out = build_omnibox_suggestions("example", &[], &history, false, 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].url, "https://example.com/docs");
+        assert_eq!(out[0].history_id, Some(42));
     }
 }

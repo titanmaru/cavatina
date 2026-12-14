@@ -295,6 +295,16 @@ impl Storage {
         Ok(deleted)
     }
 
+    /// Atomically deletes all browsing history entries and clears `last_session`
+    /// so "Reopen Last Session" cannot revive URLs after history has been wiped.
+    pub fn clear_history_and_last_session(&self) -> Result<usize> {
+        let tx = TxGuard::begin_immediate(&self.conn)?;
+        let deleted = self.clear_history()?;
+        self.clear_last_session()?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     /// Retrieves stored preferences for `origin`, if present.
     pub fn get_site_prefs(&self, origin: &str) -> Result<Option<SitePrefs>> {
         let prefs = self
@@ -749,6 +759,20 @@ mod tests {
         assert_eq!(deleted, 2);
         assert!(storage.search_history("", 10)?.is_empty());
         assert_eq!(storage.clear_history()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_history_and_last_session_wipes_both_atomically() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+        storage.record_visit("https://secret.example", "Secret", 10)?;
+        storage.save_last_session(r#"{"version":2,"windows":[],"active_window_index":0}"#, 20)?;
+        assert!(storage.load_last_session()?.is_some());
+
+        let deleted = storage.clear_history_and_last_session()?;
+        assert_eq!(deleted, 1);
+        assert!(storage.search_history("", 10)?.is_empty());
+        assert_eq!(storage.load_last_session()?, None);
         Ok(())
     }
 

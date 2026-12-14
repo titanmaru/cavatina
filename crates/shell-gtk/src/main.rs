@@ -94,14 +94,11 @@ fn main() -> gtk4::glib::ExitCode {
         });
     }
 
-    let primary_opener: Rc<RefCell<Option<window::WindowUrlOpener>>> = Rc::new(RefCell::new(None));
-
     {
         let config = Rc::clone(&config);
         let storage = Rc::clone(&storage);
         let session_coord = Rc::clone(&session_coord);
         let start_private = Rc::clone(&start_private);
-        let primary_opener = Rc::clone(&primary_opener);
         app.connect_activate(move |app| {
             let wants_private = {
                 let mut flag = start_private.borrow_mut();
@@ -122,18 +119,20 @@ fn main() -> gtk4::glib::ExitCode {
                 return;
             }
 
+            if session_coord.focus_active_normal_window() {
+                return;
+            }
             if let Some(existing) = app.active_window() {
                 existing.present();
                 return;
             }
 
-            let opener = window::launch_startup_windows(
+            let _ = window::launch_startup_windows(
                 app,
                 Rc::clone(&config),
                 Rc::clone(&storage),
                 Rc::clone(&session_coord),
             );
-            *primary_opener.borrow_mut() = Some(opener);
         });
     }
 
@@ -141,7 +140,6 @@ fn main() -> gtk4::glib::ExitCode {
         let config = Rc::clone(&config);
         let storage = Rc::clone(&storage);
         let session_coord = Rc::clone(&session_coord);
-        let primary_opener = Rc::clone(&primary_opener);
         app.connect_open(move |app, files, _hint| {
             let uris: Vec<String> = files
                 .iter()
@@ -149,24 +147,19 @@ fn main() -> gtk4::glib::ExitCode {
                 .filter(|uri| window::is_allowed_external_open_uri(uri))
                 .collect();
 
-            if primary_opener.borrow().is_none() || app.active_window().is_none() {
-                let opener = window::launch_startup_windows(
+            if !session_coord.has_live_normal_window() {
+                let _ = window::launch_startup_windows(
                     app,
                     Rc::clone(&config),
                     Rc::clone(&storage),
                     Rc::clone(&session_coord),
                 );
-                *primary_opener.borrow_mut() = Some(opener);
             }
 
-            if let Some(opener) = primary_opener.borrow().as_ref() {
-                for uri in &uris {
-                    opener.open_tab(uri);
-                }
+            for uri in &uris {
+                let _ = session_coord.open_url_in_normal_window(uri);
             }
-            if let Some(active) = app.active_window() {
-                active.present();
-            }
+            let _ = session_coord.focus_active_normal_window();
         });
     }
 

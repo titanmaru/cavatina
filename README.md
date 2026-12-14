@@ -19,20 +19,21 @@ Cavatina separates browser core logic, passkey authentication, and platform UI a
 
 ### Native Chrome & Ergonomics
 - **Restrained `libadwaita` UI** — `AdwTabBar` with drag-to-reorder, loading spinners, right-click tab context menu (Pin, Mute, Duplicate, Close Other Tabs), Safari-style `AdwTabOverview` grid, centered pill omnibox with embedded bookmark star, progressive-disclosure Downloads button, and GNOME light/dark + accent sync
+- **Address Bar Autocomplete & History Management** — Non-intrusive omnibox dropdown of previously visited URLs & bookmarks (`↑`/`↓`/`Enter`/`Esc`) with inline per-item `×` deletion, `Manage History`, and `Clear History` (completely disabled in Private windows)
 - **Instant Local Speed Dial** (`cavatina://speeddial`) backed by SQLite with 1-click bookmarking & Speed Dial pinning (`Ctrl+D`)
-- **`Ctrl+K` Quick Switcher** — Instant in-memory fuzzy search across Open Tabs, Bookmarks, History, and `>` commands (`>priv`, `>hiber`, `>adblock`, `>refresh`, `>overview`, `>dev`)
-- **Classic-Opera `F4` Side Panel** — Hidden-by-default collapsible drawer (`AdwOverlaySplitView`) for Bookmarks & History with live filter search
+- **`Ctrl+K` Quick Switcher** — Instant in-memory fuzzy search across Open Tabs, Bookmarks, History, and `>` commands (`>new`, `>priv`, `>reopen`, `>hiber`, `>adblock`, `>refresh`, `>overview`, `>dev`)
+- **Classic-Opera `F4` Side Panel** — Hidden-by-default collapsible drawer (`AdwOverlaySplitView`) for Bookmarks & History with live filter search, per-item deletion, and bulk Clear All History
 - **Classic-Opera Keyword Bangs** (`g`, `gh`, `rs`, `crates`, `mdn`, `ddg`) customizable via TOML
-- **Everyday Polish** — Two-finger trackpad Back/Forward swipe gestures, bottom-left hover URL preview pill, `target="_blank"` & middle-click new tabs, Find-in-Page (`Ctrl+F`), per-site zoom (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), compact Downloads popover (size, speed, ETA, auto-close blank download tabs, Open Folder), and a 1-page `Ctrl+,` Preferences dialog (Search Engine, Session Restore, Auto-Hibernate, Appearance, Clear History, Clear Cookies & Cache)
+- **Everyday Polish** — Two-finger trackpad Back/Forward swipe gestures, bottom-left hover URL preview pill, `target="_blank"` & middle-click new tabs, Find-in-Page (`Ctrl+F`), per-site zoom (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), compact Downloads popover (size, speed, ETA, auto-close blank download tabs, Open Folder), and a 1-page `Ctrl+,` Preferences dialog (Search Engine, Session Restore, Auto-Hibernate, Appearance, Clear History & Last Session, Clear Cookies & Cache)
 
 ### Passkeys, Privacy & Performance
 - **Native iPhone / Mobile Passkeys (`caBLEv2`)** — Built-in WebAuthn QR modal + BlueZ BLE proximity + Face ID confirmation, including discoverable passkeys (`userHandle` CTAP2 `0x04`) tested live on `webauthn.io` and `github.com`
 - **Built-in Ad & Tracker Blocker** — `adblock-rust` compiles EasyList/EasyPrivacy into WebKit's native binary `WebKitUserContentFilterStore` (`<2ms` warm mmap load, automatic 24h background refresh, live header Shield toggle) + WebKit Intelligent Tracking Prevention (ITP)
-- **Private / Incognito Windows (`Ctrl+Shift+N`)** — Isolated `WebKitNetworkSession::new_ephemeral()` with ITP enabled, isolated downloads, and zero writes to history or session storage
-- **Session Restore & Automatic Tab Hibernation** — Lazy background restore on startup + automatic 30-second idle sweep that drops inactive background `WebView`s (skipping active, pinned, and audible tabs) while snapshotting in-RAM `WebViewSessionState` so auto-wake restores Back/Forward history and scroll position
+- **Private / Incognito Windows (`Ctrl+Shift+N`)** — Isolated `WebKitNetworkSession::new_ephemeral()` with ITP enabled, isolated downloads, zero history recording, zero omnibox autocomplete queries, and zero session persistence
+- **Multi-Window Sessions, Crash Recovery Page & Tab Hibernation** — Multi-window (`Ctrl+N`) session persistence, native GTK4/`libadwaita` **Session Recovery** main page on unexpected quit (replacing Speed Dial so you choose *Restore Previous Session* or *Start New Session*), Safari-style **`≡ → Reopen Last Session`** on demand, and an automatic 30-second idle sweep that drops inactive background `WebView`s (skipping active, pinned, and audible tabs) while snapshotting in-RAM `WebViewSessionState` so auto-wake restores Back/Forward history and scroll position
 - **Fail-Closed Per-Origin Permissions & TLS Interstitial** — Quiet slide-down Allow/Deny banner for Mic, Camera, Screen Share, Notifications, Clipboard, Location, and Pointer Lock (HTTPS/`localhost` only), plus a strict CSP matte TLS certificate error page
 - **Tuned WebKitGTK 6.0 + LTO Release Binary** — `CacheModel::WebBrowser`, GPU 2D Canvas/WebGL, bfcache, memory pressure bounds, thin LTO + symbol stripping (`~10M` release binary), and Mesa `gl` renderer default on Linux to prevent Intel Meteor Lake Vulkan DMA-BUF glitches
-- **Desktop Integration & Packaging** — Custom SVG logo, freedesktop `.desktop` launcher, `GApplication` single-instance URL handling (`cavatina https://...` / `--private`), `just install-desktop`, and `cargo-deb` packaging metadata
+- **Desktop Integration & Atomic Upgrades** — Custom SVG logo, freedesktop `.desktop` launcher, `GApplication` single-instance URL handling (`cavatina https://...` / `--private`), `just install-desktop` (atomically upgrades `~/.local/bin/cavatina` while preserving all cookies, cache, bookmarks, and config), and `cargo-deb` packaging metadata
 
 ## Security Architecture
 
@@ -115,6 +116,7 @@ cp config.example.toml ~/.config/cavatina/config.toml
 | `Ctrl+T` | New tab (Speed Dial) |
 | `Ctrl+W` | Close current tab |
 | `Ctrl+Shift+T` | Reopen last closed tab |
+| `Ctrl+N` | New browser window |
 | `Ctrl+Shift+N` | New Private (ephemeral) window |
 | `Ctrl+Shift+O` | Toggle Tab Overview grid |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / Zoom out / Reset zoom (saved per site) |
@@ -122,6 +124,7 @@ cp config.example.toml ~/.config/cavatina/config.toml
 | `Alt+Left` / `Alt+Right` | Back / Forward (also two-finger trackpad swipe) |
 | `Ctrl+,` | Open Preferences & Clear Browsing Data |
 | `F12` | Open WebKit Developer Tools |
+| `Ctrl+Q` | Quit Cavatina (snapshots all open normal windows cleanly) |
 
 ## License & Third-Party Notices
 

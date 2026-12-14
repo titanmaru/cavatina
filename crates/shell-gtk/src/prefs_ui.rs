@@ -199,7 +199,8 @@ pub fn show_preferences_dialog(
 
     let clear_history_row = adw::ActionRow::builder()
         .title("Clear Browsing History")
-        .subtitle("Remove saved visit history from local storage")
+        .subtitle("Remove saved visit history and last session snapshot")
+        .use_markup(false)
         .build();
     let clear_history_btn = gtk4::Button::builder()
         .label("Clear")
@@ -215,8 +216,8 @@ pub fn show_preferences_dialog(
             let Some(row) = row_weak.upgrade() else {
                 return;
             };
-            match storage_ref.clear_history() {
-                Ok(_) => row.set_subtitle("History cleared"),
+            match storage_ref.clear_history_and_last_session() {
+                Ok(_) => row.set_subtitle("History & last session cleared"),
                 Err(err) => {
                     tracing::warn!(%err, "failed to clear browsing history");
                     row.set_subtitle("Failed to clear history");
