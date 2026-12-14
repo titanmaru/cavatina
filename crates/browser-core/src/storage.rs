@@ -257,6 +257,21 @@ impl Storage {
         Ok(entries)
     }
 
+    /// Deletes a single history entry by its `id`.
+    pub fn delete_history_entry(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM history WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Deletes a history entry matching `url` and returns whether any row was deleted.
+    pub fn delete_history_by_url(&self, url: &str) -> Result<bool> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM history WHERE url = ?1", params![url])?;
+        Ok(affected > 0)
+    }
+
     /// Deletes all browsing history entries and returns the number of rows removed.
     pub fn clear_history(&self) -> Result<usize> {
         let deleted = self.conn.execute("DELETE FROM history", params![])?;
@@ -568,6 +583,27 @@ mod tests {
 
         storage.save_session(r#"{"version":2}"#, 2_000)?;
         assert_eq!(storage.load_session()?.as_deref(), Some(r#"{"version":2}"#));
+        Ok(())
+    }
+
+    #[test]
+    fn delete_history_entry_and_by_url() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+        storage.record_visit("https://one.example", "One", 100)?;
+        storage.record_visit("https://two.example", "Two", 200)?;
+
+        let all = storage.search_history("", 10)?;
+        assert_eq!(all.len(), 2);
+
+        assert!(storage.delete_history_by_url("https://one.example")?);
+        assert!(!storage.delete_history_by_url("https://missing.example")?);
+
+        let remaining = storage.search_history("", 10)?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].url, "https://two.example");
+
+        storage.delete_history_entry(remaining[0].id)?;
+        assert!(storage.search_history("", 10)?.is_empty());
         Ok(())
     }
 

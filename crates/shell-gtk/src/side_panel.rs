@@ -78,10 +78,12 @@ pub fn filter_panel_items<T>(
 
 struct SidePanelInner {
     root: gtk4::Box,
+    history_btn: gtk4::ToggleButton,
     search_entry: gtk4::SearchEntry,
     list_box: gtk4::ListBox,
     placeholder_label: gtk4::Label,
     scrolled: gtk4::ScrolledWindow,
+    clear_history_btn: gtk4::Button,
     storage: Rc<Storage>,
     is_private: bool,
     mode: Cell<PanelMode>,
@@ -169,17 +171,29 @@ impl SidePanel {
             .child(&list_box)
             .build();
 
+        let clear_history_btn = gtk4::Button::with_label("Clear All History");
+        clear_history_btn.add_css_class("flat");
+        clear_history_btn.add_css_class("destructive-action");
+        clear_history_btn.set_margin_top(6);
+        clear_history_btn.set_margin_bottom(8);
+        clear_history_btn.set_margin_start(12);
+        clear_history_btn.set_margin_end(12);
+        clear_history_btn.set_visible(false);
+
         root.append(&header);
         root.append(&search_entry);
         root.append(&separator);
         root.append(&scrolled);
+        root.append(&clear_history_btn);
 
         let inner = Rc::new(SidePanelInner {
             root,
+            history_btn: history_btn.clone(),
             search_entry: search_entry.clone(),
             list_box: list_box.clone(),
             placeholder_label,
             scrolled,
+            clear_history_btn: clear_history_btn.clone(),
             storage,
             is_private,
             mode: Cell::new(PanelMode::Bookmarks),
@@ -188,6 +202,17 @@ impl SidePanel {
             displayed_urls: RefCell::new(Vec::new()),
             on_open_url,
             on_close,
+        });
+
+        let weak = Rc::downgrade(&inner);
+        clear_history_btn.connect_clicked(move |_| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if let Err(err) = inner.storage.clear_history() {
+                tracing::warn!(%err, "failed to clear history from side panel");
+            }
+            Self { inner }.refresh();
         });
 
         let weak = Rc::downgrade(&inner);
@@ -295,6 +320,16 @@ impl SidePanel {
         self.inner.search_entry.grab_focus();
     }
 
+    /// Switches the side panel to the History tab (no-op in Private windows) and refreshes.
+    pub fn select_history(&self) {
+        if self.inner.is_private {
+            return;
+        }
+        self.inner.mode.set(PanelMode::History);
+        self.inner.history_btn.set_active(true);
+        self.refresh();
+    }
+
     fn render_rows(&self) {
         while let Some(row) = self.inner.list_box.row_at_index(0) {
             self.inner.list_box.remove(&row);
@@ -330,6 +365,7 @@ impl SidePanel {
                     "No matching bookmarks"
                 };
                 self.inner.placeholder_label.set_text(empty_msg);
+                self.inner.clear_history_btn.set_visible(false);
             }
             PanelMode::History => {
                 let history = self.inner.history.borrow();
@@ -343,7 +379,7 @@ impl SidePanel {
                 for idx in indices {
                     let entry = &history[idx];
                     urls.push(entry.url.clone());
-                    let row = build_history_row(entry);
+                    let row = self.build_history_row(entry);
                     self.inner.list_box.append(&row);
                 }
                 let empty_msg = if query.trim().is_empty() {
@@ -352,6 +388,9 @@ impl SidePanel {
                     "No matching history"
                 };
                 self.inner.placeholder_label.set_text(empty_msg);
+                self.inner
+                    .clear_history_btn
+                    .set_visible(!self.inner.is_private && !history.is_empty());
             }
         }
 
@@ -395,24 +434,43 @@ impl SidePanel {
         row.set_child(Some(&hbox));
         row
     }
-}
 
-fn build_history_row(entry: &HistoryEntry) -> gtk4::ListBoxRow {
-    let row = gtk4::ListBoxRow::new();
+    fn build_history_row(&self, entry: &HistoryEntry) -> gtk4::ListBoxRow {
+        let row = gtk4::ListBoxRow::new();
 
-    let hbox = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(10)
-        .margin_end(10)
-        .build();
+        let hbox = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(10)
+            .margin_end(8)
+            .build();
 
-    let text_box = build_entry_text_box(&entry.title, &entry.url, false);
-    hbox.append(&text_box);
-    row.set_child(Some(&hbox));
-    row
+        let text_box = build_entry_text_box(&entry.title, &entry.url, false);
+
+        let remove_btn = gtk4::Button::from_icon_name("user-trash-symbolic");
+        remove_btn.add_css_class("flat");
+        remove_btn.set_valign(gtk4::Align::Center);
+        remove_btn.set_tooltip_text(Some("Remove from history"));
+
+        let entry_id = entry.id;
+        let weak = Rc::downgrade(&self.inner);
+        remove_btn.connect_clicked(move |_| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if let Err(err) = inner.storage.delete_history_entry(entry_id) {
+                tracing::warn!(%err, entry_id, "failed to remove history entry from side panel");
+            }
+            Self { inner }.refresh();
+        });
+
+        hbox.append(&text_box);
+        hbox.append(&remove_btn);
+        row.set_child(Some(&hbox));
+        row
+    }
 }
 
 fn build_entry_text_box(raw_title: &str, raw_url: &str, show_speed_dial_star: bool) -> gtk4::Box {

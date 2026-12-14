@@ -22,10 +22,12 @@ dev:
 check-deps:
     pkg-config --modversion gtk4 libadwaita-1 webkitgtk-6.0
 
-# Build release binary and install user-level launcher + icon into ~/.local
+# Build release binary and atomically install/upgrade user-level launcher + icon into ~/.local
+# (preserves all cookies, cache, bookmarks, history, and config.toml)
 install-desktop:
     cargo build --release -p shell-gtk --bin cavatina
-    install -Dm755 target/release/cavatina "${HOME}/.local/bin/cavatina"
+    install -Dm755 target/release/cavatina "${HOME}/.local/bin/.cavatina.new"
+    mv -f "${HOME}/.local/bin/.cavatina.new" "${HOME}/.local/bin/cavatina"
     mkdir -p "${HOME}/.local/share/applications"
     sed "s|^Exec=cavatina|Exec=${HOME}/.local/bin/cavatina|g" assets/dev.titanmaru.Cavatina.desktop > "${HOME}/.local/share/applications/dev.titanmaru.Cavatina.desktop"
     chmod 644 "${HOME}/.local/share/applications/dev.titanmaru.Cavatina.desktop"

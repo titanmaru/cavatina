@@ -8,6 +8,7 @@ use crate::bookmarks_ui::BookmarkButton;
 use crate::downloads::DownloadsManager;
 use crate::find_bar::FindBar;
 use crate::hover_pill::HoverUrlPill;
+use crate::omnibox_popup::OmniboxAutocomplete;
 use crate::permissions::PermissionBar;
 use crate::prefs_ui::show_preferences_dialog;
 use crate::quick_switcher::{OpenTabSnapshot, QuickAction, show_quick_switcher};
@@ -74,6 +75,7 @@ struct UiRefs {
     split_view: adw::OverlaySplitView,
     side_panel: SidePanel,
     omnibox: gtk4::Entry,
+    omnibox_ac: OmniboxAutocomplete,
     back_btn: gtk4::Button,
     forward_btn: gtk4::Button,
     reload_btn: gtk4::Button,
@@ -305,6 +307,7 @@ fn build_window_with_adblock(
 
     type PanelOpenCallback = Rc<dyn Fn(String)>;
     let panel_open_callback: Rc<RefCell<Option<PanelOpenCallback>>> = Rc::new(RefCell::new(None));
+    let ac_nav_callback: Rc<RefCell<Option<PanelOpenCallback>>> = Rc::new(RefCell::new(None));
     let side_panel = {
         let open_cb = Rc::clone(&panel_open_callback);
         let split_weak = split_view.downgrade();
@@ -325,6 +328,29 @@ fn build_window_with_adblock(
     };
     split_view.set_sidebar(Some(side_panel.widget()));
 
+    let omnibox_ac = {
+        let nav_cb = Rc::clone(&ac_nav_callback);
+        let side_panel_for_ac = side_panel.clone();
+        let split_for_ac = split_view.downgrade();
+        OmniboxAutocomplete::attach(
+            &omnibox,
+            Rc::clone(&storage),
+            is_private,
+            Rc::new(move |url| {
+                if let Some(cb) = nav_cb.borrow().as_ref() {
+                    cb(url);
+                }
+            }),
+            Rc::new(move || {
+                side_panel_for_ac.select_history();
+                if let Some(sv) = split_for_ac.upgrade() {
+                    sv.set_show_sidebar(true);
+                }
+                side_panel_for_ac.focus_search();
+            }),
+        )
+    };
+
     let ui = UiRefs {
         app: app.clone(),
         window: window.clone(),
@@ -333,6 +359,7 @@ fn build_window_with_adblock(
         split_view,
         side_panel,
         omnibox,
+        omnibox_ac,
         back_btn,
         forward_btn,
         reload_btn,
@@ -355,6 +382,16 @@ fn build_window_with_adblock(
             if is_allowed_web_navigation_uri(&url) {
                 navigate_active_tab(&state_for_panel, &ui_for_panel, &url);
                 ui_for_panel.split_view.set_show_sidebar(false);
+            }
+        }));
+    }
+
+    {
+        let state_for_ac = Rc::clone(&state);
+        let ui_for_ac = ui.clone();
+        *ac_nav_callback.borrow_mut() = Some(Rc::new(move |url| {
+            if is_allowed_web_navigation_uri(&url) {
+                navigate_active_tab(&state_for_ac, &ui_for_ac, &url);
             }
         }));
     }
@@ -843,7 +880,7 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
             };
 
             let (tab_id, url, entry) = selected;
-            ui_clone.omnibox.set_text(&url);
+            ui_clone.omnibox_ac.set_programmatic_text(&url);
             ui_clone.bookmark_btn.sync_for_url(&url);
             ui_clone.hover_pill.set_url(None);
             ui_clone.find_bar.on_active_tab_changed();
@@ -1145,8 +1182,12 @@ fn wire_nav_controls(
         let state = Rc::clone(state);
         let ui_clone = ui.clone();
         ui.omnibox.connect_activate(move |entry| {
-            let raw = entry.text();
-            let target = {
+            let target = if let Some(selected) = ui_clone.omnibox_ac.selected_url() {
+                ui_clone.omnibox_ac.dismiss();
+                selected
+            } else {
+                ui_clone.omnibox_ac.dismiss();
+                let raw = entry.text();
                 let cfg = ui_clone.config.borrow();
                 OmniboxInput::resolve(raw.as_str(), &cfg)
                     .target_url()
@@ -1316,7 +1357,7 @@ fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, target: &
 
         if let Some((tab_id, handles, title)) = active_pair {
             handles.tab_page.set_title(&title);
-            ui.omnibox.set_text(target);
+            ui.omnibox_ac.set_programmatic_text(target);
             ui.bookmark_btn.sync_for_url(target);
             *handles.session_state.borrow_mut() = None;
             let webview = wake_tab_if_needed(tab_id, &handles, target, state, ui);
@@ -1668,7 +1709,7 @@ fn attach_tab_page(
 
         if select_tab {
             ui.tab_view.set_selected_page(&tab_page);
-            ui.omnibox.set_text(url);
+            ui.omnibox_ac.set_programmatic_text(url);
             ui.bookmark_btn.sync_for_url(url);
             sync_nav_buttons(&webview, ui);
         }
@@ -2029,7 +2070,7 @@ fn connect_webview_signals(
 
             if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
                 if !ui.omnibox.has_focus() {
-                    ui.omnibox.set_text(&uri);
+                    ui.omnibox_ac.set_programmatic_text(&uri);
                 }
                 ui.bookmark_btn.sync_for_url(&uri);
                 sync_nav_buttons(view, &ui);

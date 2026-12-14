@@ -3,6 +3,7 @@ mod bookmarks_ui;
 mod downloads;
 mod find_bar;
 mod hover_pill;
+mod omnibox_popup;
 mod permissions;
 mod prefs_ui;
 mod quick_switcher;
