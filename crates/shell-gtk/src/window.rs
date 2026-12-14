@@ -863,6 +863,26 @@ fn configure_webview_settings(settings: &webkit6::Settings) {
     settings.set_enable_developer_extras(true);
     settings.set_javascript_can_open_windows_automatically(false);
     settings.set_enable_write_console_messages_to_stdout(false);
+
+    // Promote fixed/sticky viewport-constrained elements into composited ScrollingTree
+    // layers so they stay locked during threaded scrolling instead of chattering behind
+    // main-thread repaints.
+    let _ = enable_webkit_feature(settings, "AcceleratedCompositingForFixedPosition");
+}
+
+fn enable_webkit_feature(settings: &webkit6::Settings, identifier: &str) -> bool {
+    let Some(features) = webkit6::Settings::all_features() else {
+        return false;
+    };
+    for idx in 0..features.length() {
+        if let Some(feature) = features.get(idx)
+            && feature.identifier().as_deref() == Some(identifier)
+        {
+            settings.set_feature_enabled(&feature, true);
+            return true;
+        }
+    }
+    false
 }
 
 fn register_cavatina_scheme(storage: &Rc<Storage>) {
