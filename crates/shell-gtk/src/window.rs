@@ -56,6 +56,7 @@ pub fn build_window(
     let config = Rc::new(config);
     let storage = Rc::new(storage);
 
+    configure_webkit_runtime();
     register_cavatina_scheme(&storage);
 
     let window = adw::ApplicationWindow::builder()
@@ -205,6 +206,47 @@ pub fn build_window(
     open_new_tab(&state, &ui, initial_url, false);
 
     window
+}
+
+fn configure_webkit_runtime() {
+    // Configure network-process memory pressure bounds before tabs spawn so caches
+    // stay fast without letting runaway tabs bloat RAM.
+    let mut mem = webkit6::MemoryPressureSettings::new();
+    mem.set_memory_limit(1536);
+    mem.set_strict_threshold(0.85);
+    mem.set_conservative_threshold(0.6);
+    mem.set_poll_interval(5.0);
+    webkit6::NetworkSession::set_memory_pressure_settings(&mut mem);
+
+    if let Some(session) = webkit6::NetworkSession::default() {
+        session.set_itp_enabled(true);
+    }
+
+    if let Some(context) = webkit6::WebContext::default() {
+        context.set_cache_model(webkit6::CacheModel::WebBrowser);
+    }
+}
+
+fn configure_webview_settings(settings: &webkit6::Settings) {
+    // GPU compositing, canvas, WebGL, and instant back/forward page cache.
+    settings.set_hardware_acceleration_policy(webkit6::HardwareAccelerationPolicy::Always);
+    settings.set_enable_2d_canvas_acceleration(true);
+    settings.set_enable_webgl(true);
+    settings.set_enable_page_cache(true);
+
+    // Full modern media & WebAudio pipeline + WebKit site quirks fast-paths.
+    settings.set_enable_media(true);
+    settings.set_enable_mediasource(true);
+    settings.set_enable_media_capabilities(true);
+    settings.set_enable_webaudio(true);
+    settings.set_enable_site_specific_quirks(true);
+
+    // Native UX + security hygiene.
+    settings.set_enable_smooth_scrolling(true);
+    settings.set_enable_back_forward_navigation_gestures(true);
+    settings.set_enable_developer_extras(true);
+    settings.set_javascript_can_open_windows_automatically(false);
+    settings.set_enable_write_console_messages_to_stdout(false);
 }
 
 fn register_cavatina_scheme(storage: &Rc<Storage>) {
@@ -643,10 +685,7 @@ fn attach_tab_page(
     webview.set_hexpand(true);
 
     if let Some(settings) = webkit6::prelude::WebViewExt::settings(&webview) {
-        settings.set_enable_developer_extras(true);
-        settings.set_javascript_can_open_windows_automatically(false);
-        settings.set_enable_back_forward_navigation_gestures(true);
-        settings.set_enable_smooth_scrolling(true);
+        configure_webview_settings(&settings);
     }
 
     let trusted_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));

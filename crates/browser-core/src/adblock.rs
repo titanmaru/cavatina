@@ -120,37 +120,86 @@ pub fn refresh_filter_lists(filter_dir: &Path, urls: &[String]) -> crate::Result
         )));
     }
 
+    let mut validated_urls = Vec::with_capacity(urls.len());
     for raw_url in urls {
-        validate_https_filter_url(raw_url)?;
+        validated_urls.push(validate_https_filter_url(raw_url)?);
     }
 
-    let agent = ureq::Agent::new_with_config(
-        ureq::config::Config::builder()
-            .https_only(true)
-            .max_redirects(MAX_FILTER_REDIRECTS)
-            .timeout_global(Some(FILTER_FETCH_TIMEOUT))
-            .build(),
-    );
+    let agent = build_filter_http_agent();
 
     let mut all_lines = baseline_rule_lines();
-    for url in urls {
-        let mut response = agent.get(url.as_str()).call().map_err(|err| {
-            CoreError::InvalidState(format!("failed to fetch filter list {url}: {err}"))
-        })?;
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_FILTER_LIST_BYTES)
-            .read_to_string()
-            .map_err(|err| {
-                CoreError::InvalidState(format!("failed to read filter list {url}: {err}"))
-            })?;
+    for url in &validated_urls {
+        let body = fetch_filter_list_body(&agent, url)?;
         all_lines.extend(body.lines().map(str::to_string));
     }
 
     let shards = compile_rules_to_webkit_shards(&all_lines, MAX_RULES_PER_WEBKIT_SHARD)?;
     persist_shards(filter_dir, &shards)?;
     Ok(shards)
+}
+
+fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Result<String> {
+    let mut current = initial_url.clone();
+
+    for hop in 0..=MAX_FILTER_REDIRECTS {
+        let mut response = agent.get(current.as_str()).call().map_err(|err| {
+            CoreError::InvalidState(format!("failed to fetch filter list {current}: {err}"))
+        })?;
+
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_FILTER_REDIRECTS {
+                return Err(CoreError::InvalidState(format!(
+                    "too many redirects fetching filter list {initial_url}"
+                )));
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoreError::InvalidState(format!(
+                        "redirect response missing valid Location header for {current}"
+                    ))
+                })?;
+            current = resolve_and_validate_redirect(&current, location)?;
+            continue;
+        }
+
+        return response
+            .body_mut()
+            .with_config()
+            .limit(MAX_FILTER_LIST_BYTES)
+            .read_to_string()
+            .map_err(|err| {
+                CoreError::InvalidState(format!("failed to read filter list {current}: {err}"))
+            });
+    }
+
+    Err(CoreError::InvalidState(format!(
+        "too many redirects fetching filter list {initial_url}"
+    )))
+}
+
+fn resolve_and_validate_redirect(current: &Url, location: &str) -> crate::Result<Url> {
+    let joined = current.join(location)?;
+    validate_https_filter_url(joined.as_str())
+}
+
+fn build_filter_http_agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .https_only(true)
+            // Disable automatic redirects so every hop is re-validated against SSRF rules.
+            .max_redirects(0)
+            .timeout_global(Some(FILTER_FETCH_TIMEOUT))
+            .tls_config(tls)
+            .build(),
+    )
 }
 
 fn baseline_rule_lines() -> Vec<String> {
@@ -451,6 +500,46 @@ mod tests {
                 "expected baseline WebKit filter to include {domain}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn filter_http_agent_uses_native_tls_without_panicking() {
+        let agent = build_filter_http_agent();
+        // Port 1 on loopback refuses immediately; crucially this exercises ureq's HTTPS
+        // connector selection and ensures it never panics due to missing rustls feature.
+        let res = agent.get("https://127.0.0.1:1/easylist.txt").call();
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn redirect_validation_allows_public_https_and_blocks_ssrf_targets() -> TestResult {
+        let base = Url::parse("https://easylist.to/easylist/easylist.txt")?;
+
+        let relative = resolve_and_validate_redirect(&base, "/mirror/easylist.txt")?;
+        assert_eq!(relative.as_str(), "https://easylist.to/mirror/easylist.txt");
+
+        let cross_host =
+            resolve_and_validate_redirect(&base, "https://cdn.easylist.to/easylist.txt")?;
+        assert_eq!(cross_host.as_str(), "https://cdn.easylist.to/easylist.txt");
+
+        for blocked in [
+            "http://easylist.to/easylist.txt",
+            "https://127.0.0.1/secret",
+            "https://localhost/secret",
+            "https://sub.localhost/secret",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/internal",
+            "https://[::1]/secret",
+            "file:///etc/passwd",
+        ] {
+            let res = resolve_and_validate_redirect(&base, blocked);
+            assert!(
+                res.is_err(),
+                "expected redirect target '{blocked}' to be blocked"
+            );
+        }
+
         Ok(())
     }
 }

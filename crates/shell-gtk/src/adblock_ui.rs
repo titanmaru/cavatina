@@ -8,6 +8,7 @@ use webkit6::prelude::*;
 
 const REFRESH_STAMP_FILE: &str = ".refreshed";
 const REFRESH_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_ADBLOCK_SHARDS: usize = 32;
 
 struct AdblockState {
     enabled: bool,
@@ -59,23 +60,29 @@ impl AdblockManager {
             state,
         };
 
-        // Load cached or built-in baseline shards immediately on a short worker thread so UI startup stays instant.
+        // Fast-path startup: mmap already-compiled WebKit binary DFAs (<2ms) without
+        // re-reading or recompiling EasyList JSON shards on every launch. Fall back to
+        // building/compiling JSON shards only on a cold store.
         {
             let manager_clone = manager.clone();
             let cache_dir = filter_cache_dir.clone();
-            let (tx, rx) = async_channel::bounded::<Vec<String>>(1);
-            let _ = std::thread::Builder::new()
-                .name("cavatina-adblock-init".into())
-                .spawn(move || match load_or_build_webkit_shards(&cache_dir) {
-                    Ok(shards) => {
-                        let _ = tx.send_blocking(shards);
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "failed to load/compile initial adblock shards");
-                    }
-                });
-
             gtk4::glib::MainContext::default().spawn_local(async move {
+                if manager_clone.load_precompiled_shards().await {
+                    return;
+                }
+
+                let (tx, rx) = async_channel::bounded::<Vec<String>>(1);
+                let _ = std::thread::Builder::new()
+                    .name("cavatina-adblock-init".into())
+                    .spawn(move || match load_or_build_webkit_shards(&cache_dir) {
+                        Ok(shards) => {
+                            let _ = tx.send_blocking(shards);
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "failed to load/compile initial adblock shards");
+                        }
+                    });
+
                 if let Ok(shards) = rx.recv().await {
                     manager_clone.compile_and_apply_shards(shards).await;
                 }
@@ -155,9 +162,36 @@ impl AdblockManager {
         });
     }
 
+    async fn load_precompiled_shards(&self) -> bool {
+        let mut loaded = Vec::new();
+        for idx in 0..MAX_ADBLOCK_SHARDS {
+            let id = shard_identifier(idx);
+            match self.store.load_future(&id).await {
+                Ok(filter) => loaded.push(filter),
+                Err(_) => break,
+            }
+        }
+
+        if loaded.is_empty() {
+            return false;
+        }
+
+        let count = loaded.len();
+        {
+            let mut st = self.state.borrow_mut();
+            st.filters = loaded;
+        }
+        self.apply_filters_to_all();
+        tracing::info!(
+            shards = count,
+            "loaded precompiled WebKit adblock filters (fast path)"
+        );
+        true
+    }
+
     async fn compile_and_apply_shards(&self, shards: Vec<String>) {
         let mut compiled = Vec::with_capacity(shards.len());
-        for (idx, json) in shards.into_iter().enumerate() {
+        for (idx, json) in shards.into_iter().take(MAX_ADBLOCK_SHARDS).enumerate() {
             let id = shard_identifier(idx);
             let bytes = webkit6::glib::Bytes::from_owned(json.into_bytes());
             match self.store.save_future(&id, &bytes).await {
@@ -173,6 +207,15 @@ impl AdblockManager {
         }
 
         let count = compiled.len();
+        // Prune any leftover trailing shards from a previous larger filter set so the
+        // warm-start fast path only loads active shards.
+        for stale_idx in count..MAX_ADBLOCK_SHARDS {
+            let id = shard_identifier(stale_idx);
+            if self.store.remove_future(&id).await.is_err() {
+                break;
+            }
+        }
+
         {
             let mut st = self.state.borrow_mut();
             st.filters = compiled;

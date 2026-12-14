@@ -480,5 +480,14 @@ mod tests {
         assert!(WEBAUTHN_SHIM_TEMPLATE.contains("{{BRIDGE_TOKEN}}"));
         assert!(!WEBAUTHN_SHIM_TEMPLATE.contains("__cavatinaWebAuthnInstalled"));
         assert!(WEBAUTHN_SHIM_TEMPLATE.contains("navigator.credentials"));
+        // Regression guard for GitHub passkey sign-in (@github/webauthn-json assigns `cred.toJSON = ...`
+        // in strict mode and checks capabilities/conditional mediation).
+        assert!(WEBAUTHN_SHIM_TEMPLATE.contains("getClientCapabilities"));
+        assert!(WEBAUTHN_SHIM_TEMPLATE.contains("AuthenticatorAssertionResponse"));
+        assert!(WEBAUTHN_SHIM_TEMPLATE.contains("options.mediation === \"conditional\""));
+        assert!(WEBAUTHN_SHIM_TEMPLATE.contains("writable: true"));
+        // Defend BRIDGE_TOKEN against Object.prototype.toJSON / String.prototype.toJSON exfiltration.
+        assert!(!WEBAUTHN_SHIM_TEMPLATE.contains("token: BRIDGE_TOKEN"));
+        assert!(WEBAUTHN_SHIM_TEMPLATE.contains("MAX_CLONE_DEPTH"));
     }
 }

@@ -21,6 +21,8 @@
   const isView = ArrayBuffer.isView;
   const isArray = Array.isArray;
   const PromiseCtor = Promise;
+  const fromCharCode = String.fromCharCode;
+  const MAX_CLONE_DEPTH = 16;
 
   defineProp(window, MARKER, {
     value: true,
@@ -64,7 +66,7 @@
 
     let binary = "";
     for (let i = 0; i < bytes.length; i += 1) {
-      binary += String.fromCharCode(bytes[i]);
+      binary += fromCharCode(bytes[i]);
     }
     return btoaFn(binary)
       .replace(/\+/g, "-")
@@ -88,23 +90,30 @@
     return bytes.buffer;
   }
 
-  function clonePlain(value) {
+  function clonePlain(value, depth) {
+    const d = depth || 0;
+    if (d > MAX_CLONE_DEPTH) {
+      throw new TypeErrorCtor("WebAuthn options nesting exceeds maximum depth");
+    }
     if (value === null || typeof value !== "object") {
       return value;
     }
     if (isArray(value)) {
-      return value.map(clonePlain);
+      return value.map((item) => clonePlain(item, d + 1));
     }
     if (value instanceof ArrayBufferCtor || isView(value)) {
       return toBase64Url(value);
     }
-    const out = {};
+    const out = objCreate(null);
     const keys = objKeys(value);
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        continue;
+      }
       const prop = value[key];
       if (prop !== undefined) {
-        out[key] = clonePlain(prop);
+        out[key] = clonePlain(prop, d + 1);
       }
     }
     return out;
@@ -177,13 +186,12 @@
     throw new DomExceptionCtor("Invalid credential payload from bridge", "UnknownError");
   }
 
-  function createCredentialShell(fields) {
+  function createObjectWithProto(ctor, fields) {
     const proto =
-      typeof window.PublicKeyCredential === "function" &&
-      window.PublicKeyCredential.prototype
-        ? window.PublicKeyCredential.prototype
+      typeof ctor === "function" && ctor.prototype
+        ? ctor.prototype
         : Object.prototype;
-    const cred = objCreate(proto);
+    const obj = objCreate(proto);
     const descriptors = {};
     const keys = objKeys(fields);
     for (let i = 0; i < keys.length; i += 1) {
@@ -192,10 +200,31 @@
         value: fields[key],
         enumerable: true,
         configurable: true,
+        writable: true,
       };
     }
-    defineProps(cred, descriptors);
-    return cred;
+    defineProps(obj, descriptors);
+    return obj;
+  }
+
+  function createCredentialShell(fields) {
+    return createObjectWithProto(window.PublicKeyCredential, fields);
+  }
+
+  function sanitizeExtensionResults(raw) {
+    if (!raw || typeof raw !== "object") {
+      return {};
+    }
+    const clean = {};
+    const keys = objKeys(raw);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const val = raw[key];
+      if (val !== null && val !== undefined) {
+        clean[key] = val;
+      }
+    }
+    return clean;
   }
 
   function buildRegistrationCredential(json) {
@@ -205,15 +234,20 @@
     const transports = isArray(resp.transports)
       ? resp.transports.slice()
       : ["hybrid", "internal"];
-    const extensions = data.extensions || {};
+    const extensions = sanitizeExtensionResults(
+      data.clientExtensionResults || data.extensions
+    );
 
-    const responseObj = {
-      clientDataJSON: fromBase64Url(resp.clientDataJSON),
-      attestationObject: fromBase64Url(resp.attestationObject),
-      getTransports() {
-        return transports.slice();
-      },
-    };
+    const responseObj = createObjectWithProto(
+      window.AuthenticatorAttestationResponse,
+      {
+        clientDataJSON: fromBase64Url(resp.clientDataJSON),
+        attestationObject: fromBase64Url(resp.attestationObject),
+        getTransports() {
+          return transports.slice();
+        },
+      }
+    );
 
     return createCredentialShell({
       id: data.id,
@@ -230,7 +264,11 @@
           rawId: data.rawId,
           type: credType,
           authenticatorAttachment: "cross-platform",
-          response: data.response,
+          response: {
+            clientDataJSON: resp.clientDataJSON,
+            attestationObject: resp.attestationObject,
+            transports: transports.slice(),
+          },
           clientExtensionResults: extensions,
         };
       },
@@ -241,16 +279,24 @@
     const data = parsePayload(json);
     const resp = data.response || {};
     const credType = data.type || "public-key";
-    const extensions = data.extensions || {};
-    const userHandle =
-      typeof resp.userHandle === "string" ? fromBase64Url(resp.userHandle) : null;
+    const extensions = sanitizeExtensionResults(
+      data.clientExtensionResults || data.extensions
+    );
+    const userHandleB64 =
+      typeof resp.userHandle === "string" && resp.userHandle.length > 0
+        ? resp.userHandle
+        : null;
+    const userHandle = userHandleB64 ? fromBase64Url(userHandleB64) : null;
 
-    const responseObj = {
-      authenticatorData: fromBase64Url(resp.authenticatorData),
-      clientDataJSON: fromBase64Url(resp.clientDataJSON),
-      signature: fromBase64Url(resp.signature),
-      userHandle,
-    };
+    const responseObj = createObjectWithProto(
+      window.AuthenticatorAssertionResponse,
+      {
+        authenticatorData: fromBase64Url(resp.authenticatorData),
+        clientDataJSON: fromBase64Url(resp.clientDataJSON),
+        signature: fromBase64Url(resp.signature),
+        userHandle,
+      }
+    );
 
     return createCredentialShell({
       id: data.id,
@@ -262,12 +308,20 @@
         return extensions;
       },
       toJSON() {
+        const jsonResp = {
+          authenticatorData: resp.authenticatorData,
+          clientDataJSON: resp.clientDataJSON,
+          signature: resp.signature,
+        };
+        if (userHandleB64 !== null) {
+          jsonResp.userHandle = userHandleB64;
+        }
         return {
           id: data.id,
           rawId: data.rawId,
           type: credType,
           authenticatorAttachment: "cross-platform",
-          response: data.response,
+          response: jsonResp,
           clientExtensionResults: extensions,
         };
       },
@@ -287,13 +341,30 @@
     const pkc = window.PublicKeyCredential;
 
     defineProp(pkc, "isUserVerifyingPlatformAuthenticatorAvailable", {
-      value: () => PromiseCtor.resolve(false),
+      value: () => PromiseCtor.resolve(true),
       configurable: true,
       writable: true,
     });
 
     defineProp(pkc, "isConditionalMediationAvailable", {
       value: () => PromiseCtor.resolve(false),
+      configurable: true,
+      writable: true,
+    });
+
+    defineProp(pkc, "getClientCapabilities", {
+      value: () =>
+        PromiseCtor.resolve({
+          conditionalCreate: false,
+          conditionalGet: false,
+          hybridTransport: true,
+          passkeyPlatformAuthenticator: true,
+          userVerifyingPlatformAuthenticator: true,
+          relatedOrigins: false,
+          signalAllAcceptedCredentials: false,
+          signalCurrentUserDetails: false,
+          signalUnknownCredential: false,
+        }),
       configurable: true,
       writable: true,
     });
@@ -359,11 +430,27 @@
       );
     }
     try {
-      const envelope = jsonStringify({
-        token: BRIDGE_TOKEN,
-        op: payload.op,
-        publicKey: payload.publicKey,
-      });
+      const opLiteral =
+        payload.op === "create"
+          ? '"create"'
+          : payload.op === "get"
+            ? '"get"'
+            : null;
+      if (!opLiteral) {
+        throw new TypeErrorCtor("Unsupported WebAuthn operation");
+      }
+      // Assemble the JSON envelope directly without passing BRIDGE_TOKEN through
+      // JSON.stringify or placing it on an object inheriting Object.prototype,
+      // defeating Object.prototype.toJSON / String.prototype.toJSON token exfiltration.
+      const pkJson = jsonStringify(payload.publicKey);
+      const envelope =
+        '{"token":"' +
+        BRIDGE_TOKEN +
+        '","op":' +
+        opLiteral +
+        ',"publicKey":' +
+        pkJson +
+        "}";
       return await rawPostMessage(envelope);
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
@@ -377,6 +464,7 @@
         value: {},
         configurable: true,
         enumerable: true,
+        writable: true,
       });
     }
 
@@ -417,6 +505,15 @@
     defineProp(container, "get", {
       value: async function get(options) {
         if (options && options.publicKey) {
+          if (options.mediation === "conditional") {
+            throw new DomExceptionCtor(
+              "Conditional mediation is not supported",
+              "NotSupportedError"
+            );
+          }
+          if (options.mediation === "silent") {
+            return null;
+          }
           if (options.signal && options.signal.aborted) {
             throw (
               options.signal.reason ||

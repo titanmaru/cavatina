@@ -252,7 +252,7 @@ fn execute_ceremony_with_backend(
                 .map_err(map_authenticator_error)?;
             cred.response.client_data_json = client_data_json;
             normalize_registration_credential(&mut cred)?;
-            serde_json::to_string(&cred).map_err(|e| PasskeyError::Serialization(e.to_string()))
+            serialize_clean_credential(&cred)
         }
         PasskeyRequest::Get { options, .. } => {
             let pk = options.public_key;
@@ -264,7 +264,22 @@ fn execute_ceremony_with_backend(
                 .map_err(map_authenticator_error)?;
             cred.response.client_data_json = client_data_json;
             normalize_assertion_credential(&mut cred);
-            serde_json::to_string(&cred).map_err(|e| PasskeyError::Serialization(e.to_string()))
+            let auth_flags = cred
+                .response
+                .authenticator_data
+                .get(32)
+                .copied()
+                .unwrap_or(0);
+            tracing::debug!(
+                origin = %origin.origin().ascii_serialization(),
+                cred_id_len = cred.raw_id.len(),
+                auth_data_len = cred.response.authenticator_data.len(),
+                auth_data_flags = format_args!("0x{auth_flags:02x}"),
+                has_user_handle = cred.response.user_handle.is_some(),
+                user_handle_len = cred.response.user_handle.as_ref().map_or(0, Vec::len),
+                "WebAuthn assertion produced"
+            );
+            serialize_clean_credential(&cred)
         }
     }
 }
@@ -306,6 +321,21 @@ fn normalize_registration_credential(
     }
 
     Ok(())
+}
+
+/// Serializes a WebAuthn credential while stripping null-valued fields inside `extensions`
+/// (upstream `webauthn-rs-proto` serializes `None` extension outputs as `"appid": null`,
+/// `"hmac_get_secret": null`, which breaks strict RPs like GitHub).
+fn serialize_clean_credential<T: serde::Serialize>(cred: &T) -> Result<String, PasskeyError> {
+    let mut val =
+        serde_json::to_value(cred).map_err(|e| PasskeyError::Serialization(e.to_string()))?;
+    if let Some(ext) = val
+        .get_mut("extensions")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        ext.retain(|_, v| !v.is_null());
+    }
+    serde_json::to_string(&val).map_err(|e| PasskeyError::Serialization(e.to_string()))
 }
 
 fn normalize_assertion_credential(cred: &mut PublicKeyCredential) {
@@ -672,6 +702,108 @@ mod tests {
             Some(Sha256::digest(&decoded_client_data).to_vec()),
             mock.last_client_data_hash
         );
+        assert_eq!(
+            json["response"]["userHandle"],
+            URL_SAFE_NO_PAD.encode([0x01u8, 0x02u8])
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn ctap2_get_assertion_response_preserves_user_handle() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use webauthn_authenticator_rs::ctap2::commands::GetAssertionResponse;
+
+        let expected_user_id = b"github-user-handle-42".to_vec();
+        let cred_id = vec![0xAA, 0xBB, 0xCC, 0xDD];
+
+        let mut cbor_map: BTreeMap<u32, serde_cbor_2::Value> = BTreeMap::new();
+        cbor_map.insert(
+            0x01,
+            serde_cbor_2::Value::Map(BTreeMap::from([
+                (
+                    serde_cbor_2::Value::Text("id".into()),
+                    serde_cbor_2::Value::Bytes(cred_id.clone()),
+                ),
+                (
+                    serde_cbor_2::Value::Text("type".into()),
+                    serde_cbor_2::Value::Text("public-key".into()),
+                ),
+            ])),
+        );
+        cbor_map.insert(0x02, serde_cbor_2::Value::Bytes(vec![0x11; 37]));
+        cbor_map.insert(0x03, serde_cbor_2::Value::Bytes(vec![0x22; 64]));
+        cbor_map.insert(
+            0x04,
+            serde_cbor_2::Value::Map(BTreeMap::from([
+                (
+                    serde_cbor_2::Value::Text("id".into()),
+                    serde_cbor_2::Value::Bytes(expected_user_id.clone()),
+                ),
+                (
+                    serde_cbor_2::Value::Text("name".into()),
+                    serde_cbor_2::Value::Text("titanmaru".into()),
+                ),
+            ])),
+        );
+
+        let parsed = GetAssertionResponse::try_from(cbor_map)?;
+        assert_eq!(parsed.user_handle, Some(expected_user_id.clone()));
+        assert_eq!(
+            parsed.credential.as_ref().map(|c| c.id.as_slice()),
+            Some(cred_id.as_slice())
+        );
+
+        // Verify round-trip back to CBOR map retains key 0x04 -> { "id": Bytes(...) }.
+        let round_trip: BTreeMap<u32, serde_cbor_2::Value> = parsed.into();
+        let reparsed = GetAssertionResponse::try_from(round_trip)?;
+        assert_eq!(reparsed.user_handle, Some(expected_user_id));
+
+        Ok(())
+    }
+
+    #[test]
+    fn end_to_end_github_discoverable_auth_preserves_user_handle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let expected_cred_id = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let mut mock = MockCtap2Backend {
+            attestation_object: Vec::new(),
+            assertion_raw_id: expected_cred_id.clone(),
+            last_client_data_hash: None,
+        };
+
+        let origin = validate_origin("https://github.com/login")?;
+        let get_json = r#"{
+            "op": "get",
+            "publicKey": {
+                "challenge": "Y2hhbGxlbmdlLWdpdGh1Yg",
+                "rpId": "github.com",
+                "allowCredentials": [],
+                "userVerification": "preferred",
+                "hints": ["hybrid"]
+            }
+        }"#;
+        let req = parse_js_request(&origin, get_json)?;
+        let response_json = execute_ceremony_with_backend(&mut mock, &origin, req)?;
+        let json: serde_json::Value = serde_json::from_str(&response_json)?;
+
+        assert_eq!(json["type"], "public-key");
+        assert_eq!(json["rawId"], URL_SAFE_NO_PAD.encode(&expected_cred_id));
+        assert_eq!(
+            json["response"]["userHandle"],
+            URL_SAFE_NO_PAD.encode([0x01u8, 0x02u8])
+        );
+        // Must not leak null extension placeholders ("appid": null, "hmac_get_secret": null).
+        assert_eq!(json["extensions"], serde_json::json!({}));
+
+        let client_data_b64 = json["response"]["clientDataJSON"]
+            .as_str()
+            .ok_or("missing clientDataJSON string")?;
+        let decoded = URL_SAFE_NO_PAD.decode(client_data_b64)?;
+        let client_data: serde_json::Value = serde_json::from_slice(&decoded)?;
+        assert_eq!(client_data["origin"], "https://github.com");
+        assert_eq!(client_data["type"], "webauthn.get");
 
         Ok(())
     }

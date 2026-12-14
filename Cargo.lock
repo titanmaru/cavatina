@@ -3911,8 +3911,6 @@ dependencies = [
 [[package]]
 name = "webauthn-authenticator-rs"
 version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5851f452b05ff00143879f4bd637277675163efe8fd7685b0743b62039f7b5b4"
 dependencies = [
  "async-stream",
  "async-trait",

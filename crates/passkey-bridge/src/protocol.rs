@@ -256,17 +256,24 @@ fn parse_get_request(
 fn deserialize_with_extension_fallback<T: serde::de::DeserializeOwned>(
     mut pk: Map<String, Value>,
 ) -> Result<T, PasskeyError> {
-    match serde_json::from_value(json!({ "publicKey": &pk })) {
-        Ok(parsed) => Ok(parsed),
-        Err(first_err) => {
-            if pk.remove("extensions").is_some() {
-                serde_json::from_value(json!({ "publicKey": &pk }))
-                    .map_err(|e| PasskeyError::InvalidRequest(e.to_string()))
-            } else {
-                Err(PasskeyError::InvalidRequest(first_err.to_string()))
-            }
-        }
+    let first_err = match serde_json::from_value(json!({ "publicKey": &pk })) {
+        Ok(parsed) => return Ok(parsed),
+        Err(err) => err,
+    };
+
+    // Retry stripping unsupported extensions first, then unknown future `hints`
+    // (webauthn-rs-proto 0.6.3 does not ignore unknown `PublicKeyCredentialHints` variants).
+    let had_ext = pk.remove("extensions").is_some();
+    if had_ext && let Ok(parsed) = serde_json::from_value(json!({ "publicKey": &pk })) {
+        return Ok(parsed);
     }
+
+    if pk.remove("hints").is_some() {
+        return serde_json::from_value(json!({ "publicKey": &pk }))
+            .map_err(|e| PasskeyError::InvalidRequest(e.to_string()));
+    }
+
+    Err(PasskeyError::InvalidRequest(first_err.to_string()))
 }
 
 fn validate_rp_id(effective_host: &str, rp_id: &str) -> Result<(), PasskeyError> {
@@ -479,6 +486,29 @@ mod tests {
         let oversized = " ".repeat(MAX_REQUEST_JSON_BYTES + 1);
         let res = parse_js_request(&origin, &oversized);
         assert!(matches!(res, Err(PasskeyError::InvalidRequest(_))));
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_js_request_handles_github_discoverable_get_and_unknown_hints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let origin = validate_origin("https://github.com/session")?;
+        let github_get = r#"{
+            "op": "get",
+            "publicKey": {
+                "challenge": "Y2hhbGxlbmdlLWdpdGh1Yg",
+                "rpId": "github.com",
+                "allowCredentials": [],
+                "userVerification": "preferred",
+                "hints": ["hybrid", "future-unknown-hint"],
+                "extensions": { "unknownExt": true }
+            }
+        }"#;
+
+        let req = parse_js_request(&origin, github_get)?;
+        assert_eq!(req.rp_id(), "github.com");
+        assert!(!req.is_registration());
 
         Ok(())
     }
