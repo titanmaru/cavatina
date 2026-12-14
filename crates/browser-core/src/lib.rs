@@ -2,6 +2,7 @@ pub mod adblock;
 pub mod config;
 pub mod error;
 pub mod omnibox;
+pub mod session;
 pub mod storage;
 pub mod workspace;
 
@@ -11,6 +12,12 @@ pub use adblock::{
 };
 pub use config::Config;
 pub use error::{CoreError, Result};
-pub use omnibox::{OmniboxAction, OmniboxInput, OmniboxSuggestion};
+pub use omnibox::{
+    OmniboxAction, OmniboxInput, OmniboxSuggestion, SuggestionSource, rank_suggestions,
+};
+pub use session::{
+    MAX_SESSION_TABS, SESSION_SCHEMA_VERSION, SessionSnapshot, SessionTab, deserialize_session,
+    is_restorable_session_url, serialize_session,
+};
 pub use storage::{Bookmark, HistoryEntry, SitePrefs, Storage};
 pub use workspace::{Tab, TabId, Workspace, WorkspaceId, WorkspaceManager};

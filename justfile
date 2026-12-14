@@ -10,13 +10,13 @@ check:
     cargo clippy --all-targets -- -D warnings
     cargo nextest run
 
-# Run the browser (optimized release build for snappy UI)
+# Run the browser (optimized release build for snappy UI; defaults GSK_RENDERER=ngl for Mesa/Wayland stability)
 run:
-    RUST_LOG=info cargo run --release -p shell-gtk --bin cavatina
+    GSK_RENDERER="${GSK_RENDERER:-ngl}" RUST_LOG=info cargo run --release -p shell-gtk --bin cavatina
 
 # Run unoptimized debug build (fast compile for dev iteration)
 dev:
-    RUST_LOG=info cargo run -p shell-gtk --bin cavatina
+    GSK_RENDERER="${GSK_RENDERER:-ngl}" RUST_LOG=info cargo run -p shell-gtk --bin cavatina
 
 # Verify Ubuntu system dependencies
 check-deps:

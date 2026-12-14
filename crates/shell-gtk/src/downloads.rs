@@ -102,6 +102,9 @@ impl DownloadsUi {
 
         self.empty_label.set_visible(entries.is_empty());
         self.clear_btn.set_sensitive(has_finished);
+        // Safari-style progressive disclosure: only show the Downloads toolbar icon
+        // when there are active or un-cleared downloads.
+        self.button.set_visible(!entries.is_empty());
 
         if has_active {
             self.button.add_css_class("accent");
@@ -126,12 +129,16 @@ impl DownloadsUiWeak {
 }
 
 impl DownloadsManager {
-    /// Creates the Downloads button + popover and hooks `NetworkSession::default()`'s
-    /// `download-started` signal.
-    pub fn new(parent_window: &adw::ApplicationWindow) -> Self {
+    /// Creates the Downloads button + popover and hooks the given [`webkit6::NetworkSession`]
+    /// (or `NetworkSession::default()` when `None`) for `download-started`.
+    pub fn new(
+        parent_window: &adw::ApplicationWindow,
+        network_session: Option<&webkit6::NetworkSession>,
+    ) -> Self {
         let button = gtk4::MenuButton::new();
         button.set_icon_name("folder-download-symbolic");
         button.add_css_class("flat");
+        button.set_visible(false);
         button.set_tooltip_text(Some("Downloads"));
 
         let popover = gtk4::Popover::new();
@@ -211,7 +218,10 @@ impl DownloadsManager {
         });
 
         let download_dir = resolve_downloads_dir();
-        if let Some(session) = webkit6::NetworkSession::default() {
+        let target_session = network_session
+            .cloned()
+            .or_else(webkit6::NetworkSession::default);
+        if let Some(session) = target_session {
             let ui_weak = ui.downgrade();
             session.connect_download_started(move |_, download| {
                 let Some(ui) = ui_weak.upgrade() else {
@@ -220,7 +230,7 @@ impl DownloadsManager {
                 attach_download(&ui, download, &download_dir);
             });
         } else {
-            tracing::warn!("no default WebKit NetworkSession; downloads will not be tracked");
+            tracing::warn!("no WebKit NetworkSession; downloads will not be tracked");
         }
 
         Self { button }
@@ -229,6 +239,12 @@ impl DownloadsManager {
     /// Returns the compact header bar `MenuButton` (with `folder-download-symbolic`).
     pub fn button(&self) -> &gtk4::MenuButton {
         &self.button
+    }
+
+    /// Reveals the downloads button (if hidden) and opens its popover.
+    pub fn popup(&self) {
+        self.button.set_visible(true);
+        self.button.popup();
     }
 }
 

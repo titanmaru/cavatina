@@ -33,19 +33,26 @@ impl ActiveCeremony {
 }
 
 /// Creates a `WebView` with Cavatina's hardened native Rust WebAuthn caBLEv2 bridge
-/// and adblock content filters attached.
+/// and adblock content filters attached, optionally bound to an ephemeral `NetworkSession`.
 pub fn create_webauthn_webview(
     parent_window: &adw::ApplicationWindow,
     adblock: &AdblockManager,
+    network_session: Option<&webkit6::NetworkSession>,
 ) -> webkit6::WebView {
     let ucm = webkit6::UserContentManager::new();
     adblock.attach(&ucm);
 
+    let build_view = |ucm: &webkit6::UserContentManager| {
+        let mut builder = webkit6::WebView::builder().user_content_manager(ucm);
+        if let Some(session) = network_session {
+            builder = builder.network_session(session);
+        }
+        builder.build()
+    };
+
     let Some(bridge_token) = generate_bridge_token() else {
         tracing::error!("OS CSPRNG unavailable; WebAuthn bridge disabled for this tab");
-        return webkit6::WebView::builder()
-            .user_content_manager(&ucm)
-            .build();
+        return build_view(&ucm);
     };
 
     let shim_source = WEBAUTHN_SHIM_TEMPLATE.replace("{{BRIDGE_TOKEN}}", &bridge_token);
@@ -60,9 +67,7 @@ pub fn create_webauthn_webview(
     ucm.add_script(&shim);
     ucm.register_script_message_handler_with_reply(HANDLER_NAME, None);
 
-    let webview = webkit6::WebView::builder()
-        .user_content_manager(&ucm)
-        .build();
+    let webview = build_view(&ucm);
 
     let active_ceremony: Rc<RefCell<Option<ActiveCeremony>>> = Rc::new(RefCell::new(None));
 

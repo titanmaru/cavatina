@@ -1,11 +1,13 @@
 mod adblock_ui;
+mod bookmarks_ui;
 mod downloads;
 mod find_bar;
 mod hover_pill;
+mod permissions;
+mod quick_switcher;
 mod webauthn;
 mod window;
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use browser_core::{Config, Storage};
@@ -16,9 +18,10 @@ use tracing_subscriber::EnvFilter;
 const APP_ID: &str = "dev.titanmaru.Cavatina";
 
 fn main() -> gtk4::glib::ExitCode {
+    ensure_stable_gsk_renderer();
     init_tracing();
 
-    let config = load_config();
+    let config = Rc::new(load_config());
     if config.disable_dmabuf {
         tracing::info!(
             "config.disable_dmabuf is true; set WEBKIT_DISABLE_DMABUF_RENDERER=1 in the environment before launching if needed"
@@ -28,6 +31,7 @@ fn main() -> gtk4::glib::ExitCode {
     let Some(storage) = open_storage() else {
         return gtk4::glib::ExitCode::FAILURE;
     };
+    let storage = Rc::new(storage);
 
     let app = adw::Application::builder().application_id(APP_ID).build();
 
@@ -46,23 +50,19 @@ fn main() -> gtk4::glib::ExitCode {
         }
     });
 
-    let pending_config = Rc::new(RefCell::new(Some(config)));
-    let pending_storage = Rc::new(RefCell::new(Some(storage)));
-
     app.connect_activate(move |app| {
         if let Some(existing) = app.active_window() {
             existing.present();
             return;
         }
 
-        let cfg = pending_config.borrow_mut().take();
-        let store = pending_storage.borrow_mut().take();
-        if let (Some(config), Some(storage)) = (cfg, store) {
-            let win = window::build_window(app, config, storage);
-            win.present();
-        } else {
-            tracing::error!("window activation called after initial state was already consumed");
-        }
+        let win = window::build_window(
+            app,
+            Rc::clone(&config),
+            Rc::clone(&storage),
+            window::WindowMode::Normal,
+        );
+        win.present();
     });
 
     app.run()
@@ -72,6 +72,34 @@ fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
+
+/// Defaults GTK4's scene renderer to `ngl` (OpenGL) when `GSK_RENDERER` is unset on Linux.
+///
+/// GTK 4.22 defaults to `vulkan`, which hits a Mesa ANV + WebKitGTK DMA-BUF texture
+/// corruption bug (diagonal black bands/triangles) on Intel Meteor Lake / Arc GPUs.
+/// Re-execing once before GTK initializes keeps 100% GPU hardware acceleration via
+/// Mesa `iris` OpenGL with zero `unsafe` code, while honoring explicit user overrides.
+#[cfg(target_os = "linux")]
+fn ensure_stable_gsk_renderer() {
+    use std::os::unix::process::CommandExt;
+
+    if std::env::var_os("GSK_RENDERER").is_some() {
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("GSK_RENDERER", "ngl")
+        .exec();
+    eprintln!("cavatina: failed to re-exec with GSK_RENDERER=ngl: {err}");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_stable_gsk_renderer() {}
 
 fn load_config() -> Config {
     match Config::default_config_path() {

@@ -151,6 +151,42 @@ impl Storage {
         Ok(())
     }
 
+    /// Finds the first bookmark matching `url`, ordered by `id ASC`.
+    pub fn find_bookmark_by_url(&self, url: &str) -> Result<Option<Bookmark>> {
+        let bookmark = self
+            .conn
+            .query_row(
+                "
+                SELECT id, title, url, folder, is_speed_dial, position
+                FROM bookmarks
+                WHERE url = ?1
+                ORDER BY id ASC
+                LIMIT 1
+                ",
+                params![url],
+                row_to_bookmark,
+            )
+            .optional()?;
+        Ok(bookmark)
+    }
+
+    /// Updates the `title` and `is_speed_dial` flag of a bookmark by `id`.
+    pub fn update_bookmark(&self, id: i64, title: &str, is_speed_dial: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE bookmarks SET title = ?1, is_speed_dial = ?2 WHERE id = ?3",
+            params![title, i64::from(is_speed_dial), id],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes all bookmarks matching `url` and returns whether any row was deleted.
+    pub fn delete_bookmark_by_url(&self, url: &str) -> Result<bool> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+        Ok(affected > 0)
+    }
+
     /// Seeds default speed-dial bookmarks if the bookmarks table is empty.
     pub fn seed_default_speed_dial_if_empty(&self) -> Result<()> {
         let count: i64 =
@@ -406,6 +442,52 @@ mod tests {
 
         storage.delete_bookmark(regular_id)?;
         assert_eq!(storage.list_bookmarks()?.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn find_update_and_delete_bookmark_by_url() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+
+        assert!(
+            storage
+                .find_bookmark_by_url("https://example.com")?
+                .is_none()
+        );
+        assert!(!storage.delete_bookmark_by_url("https://example.com")?);
+
+        let first_id = storage.add_bookmark("Example", "https://example.com", "Reading", false)?;
+        let _second_id = storage.add_bookmark("Example Dup", "https://example.com", "", true)?;
+
+        let found = storage
+            .find_bookmark_by_url("https://example.com")?
+            .ok_or("expected bookmark to exist")?;
+        assert_eq!(found.id, first_id);
+        assert_eq!(found.title, "Example");
+        assert!(!found.is_speed_dial);
+
+        storage.update_bookmark(first_id, "Example Updated", true)?;
+        let updated = storage
+            .find_bookmark_by_url("https://example.com")?
+            .ok_or("expected updated bookmark")?;
+        assert_eq!(updated.id, first_id);
+        assert_eq!(updated.title, "Example Updated");
+        assert!(updated.is_speed_dial);
+
+        storage.update_bookmark(first_id, "Example Regular", false)?;
+        let toggled_back = storage
+            .find_bookmark_by_url("https://example.com")?
+            .ok_or("expected toggled bookmark")?;
+        assert_eq!(toggled_back.title, "Example Regular");
+        assert!(!toggled_back.is_speed_dial);
+
+        assert!(storage.delete_bookmark_by_url("https://example.com")?);
+        assert!(
+            storage
+                .find_bookmark_by_url("https://example.com")?
+                .is_none()
+        );
+        assert!(!storage.delete_bookmark_by_url("https://example.com")?);
         Ok(())
     }
 
