@@ -26,7 +26,9 @@ check-deps:
 install-desktop:
     cargo build --release -p shell-gtk --bin cavatina
     install -Dm755 target/release/cavatina "${HOME}/.local/bin/cavatina"
-    install -Dm644 assets/dev.titanmaru.Cavatina.desktop "${HOME}/.local/share/applications/dev.titanmaru.Cavatina.desktop"
+    mkdir -p "${HOME}/.local/share/applications"
+    sed "s|^Exec=cavatina|Exec=${HOME}/.local/bin/cavatina|g" assets/dev.titanmaru.Cavatina.desktop > "${HOME}/.local/share/applications/dev.titanmaru.Cavatina.desktop"
+    chmod 644 "${HOME}/.local/share/applications/dev.titanmaru.Cavatina.desktop"
     install -Dm644 assets/dev.titanmaru.Cavatina.svg "${HOME}/.local/share/icons/hicolor/scalable/apps/dev.titanmaru.Cavatina.svg"
     update-desktop-database "${HOME}/.local/share/applications" 2>/dev/null || true
     gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" 2>/dev/null || true
