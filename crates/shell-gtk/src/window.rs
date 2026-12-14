@@ -864,13 +864,15 @@ fn configure_webview_settings(settings: &webkit6::Settings) {
     settings.set_javascript_can_open_windows_automatically(false);
     settings.set_enable_write_console_messages_to_stdout(false);
 
-    // Promote fixed/sticky viewport-constrained elements into composited ScrollingTree
-    // layers so they stay locked during threaded scrolling instead of chattering behind
-    // main-thread repaints.
-    let _ = enable_webkit_feature(settings, "AcceleratedCompositingForFixedPosition");
+    // Promote fixed/sticky viewport-constrained elements and keep frame scrolling
+    // synchronized with layout commits to avoid WebKitGTK 2.52 ScrollingTreeCoordinated
+    // sticky-header flickering on Wayland fractional scaling (e.g. MDN).
+    let _ = set_webkit_feature(settings, "AcceleratedCompositingForFixedPosition", true);
+    let _ = set_webkit_feature(settings, "ThreadedScrolling", false);
+    let _ = set_webkit_feature(settings, "AsyncFrameScrolling", false);
 }
 
-fn enable_webkit_feature(settings: &webkit6::Settings, identifier: &str) -> bool {
+fn set_webkit_feature(settings: &webkit6::Settings, identifier: &str, enabled: bool) -> bool {
     let Some(features) = webkit6::Settings::all_features() else {
         return false;
     };
@@ -878,7 +880,7 @@ fn enable_webkit_feature(settings: &webkit6::Settings, identifier: &str) -> bool
         if let Some(feature) = features.get(idx)
             && feature.identifier().as_deref() == Some(identifier)
         {
-            settings.set_feature_enabled(&feature, true);
+            settings.set_feature_enabled(&feature, enabled);
             return true;
         }
     }
