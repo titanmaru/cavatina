@@ -17,7 +17,7 @@ Use this skill whenever editing `crates/shell-gtk/src/` (windows, tabs, menus, o
 
 ## 2. WebKitGTK 2.52 & GTK 4.22 Invariants (Do Not Regress)
 - **Renderer (`main.rs`):** Keep the zero-`unsafe` one-shot `CommandExt::exec` defaulting `GSK_RENDERER=gl` on Linux unless explicitly set in env (avoids Mesa ANV + WebKitGTK Vulkan DMA-BUF black-triangle corruption on Intel Meteor Lake/Arc).
-- **Sticky/fixed scroll smoothness (`window.rs`):** In `configure_webview_settings`, keep `HardwareAccelerationPolicy::Always`, `enable_smooth_scrolling(true)`, `AcceleratedCompositingForFixedPosition = true`, and `ThreadedScrolling = false` + `AsyncFrameScrolling = false` (eliminates WebKitGTK 2.52 `ScrollingTreeCoordinated` sticky-header flicker under Wayland fractional scaling).
+- **Sticky/fixed scroll smoothness (`window.rs`):** In `configure_webview_settings`, keep `HardwareAccelerationPolicy::Always`, `enable_smooth_scrolling(true)`, `AcceleratedCompositingForFixedPosition = true`, and `ThreadedScrolling = false` (eliminates WebKitGTK 2.52 `ScrollingTreeCoordinated` sticky-header flicker under Wayland fractional scaling).
 - **Memory pressure order (`window.rs`):** Always call `set_strict_threshold(0.85)` **before** `set_conservative_threshold(0.6)` (default strict is `0.5`, which triggers a GLib `CRITICAL` assertion if conservative is set first).
 - **Clean WebView teardown (`window.rs`):** On `connect_close_page` and hibernation, clear `entry.webview`, drop `session_state` on close, and remove box children so GPU DMA-BUF textures release cleanly.
 - **Pango markup safety:** Always set `.use_markup(false)` on `AdwActionRow` displaying dynamic titles, URLs, or file paths; escape `&amp;` in static markup titles (`AdwPreferencesGroup`).

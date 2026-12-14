@@ -41,7 +41,7 @@ Cavatina is a fast, minimal, Opera/Netscape-restomod web browser written in Rust
   - Keep `cavatina://` registered `display_isolated` + `no_access`, enforce `default-src 'none'` CSP on internal HTML, and strip control/BiDi characters from untrusted chrome text.
 - **GTK4 / WebKitGTK 2.52 stability (Ubuntu 26.04 Wayland)**:
   - Keep `GSK_RENDERER=gl` default in `main.rs` (prevents Intel Meteor Lake Vulkan DMA-BUF diagonal black-triangle corruption).
-  - Keep `AcceleratedCompositingForFixedPosition = true` with `ThreadedScrolling = false` and `AsyncFrameScrolling = false` (prevents `ScrollingTreeCoordinated` sticky-header flicker under Wayland fractional scaling).
+  - Keep `AcceleratedCompositingForFixedPosition = true` with `ThreadedScrolling = false` (prevents `ScrollingTreeCoordinated` sticky-header flicker under Wayland fractional scaling).
   - Always set `set_strict_threshold(0.85)` before `set_conservative_threshold(0.6)` on `WebKitMemoryPressureSettings`.
   - Set `.use_markup(false)` on any `AdwActionRow` displaying dynamic titles/URLs/paths (or escape `&amp;` in static markup titles).
   - Drop `RefCell` borrows before calling GTK mutators that emit synchronous signals.
