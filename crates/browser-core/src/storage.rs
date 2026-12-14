@@ -257,6 +257,12 @@ impl Storage {
         Ok(entries)
     }
 
+    /// Deletes all browsing history entries and returns the number of rows removed.
+    pub fn clear_history(&self) -> Result<usize> {
+        let deleted = self.conn.execute("DELETE FROM history", params![])?;
+        Ok(deleted)
+    }
+
     /// Retrieves stored preferences for `origin`, if present.
     pub fn get_site_prefs(&self, origin: &str) -> Result<Option<SitePrefs>> {
         let prefs = self
@@ -319,6 +325,12 @@ impl Storage {
             )
             .optional()?;
         Ok(payload)
+    }
+
+    /// Clears the persisted workspace session snapshot.
+    pub fn clear_session(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM sessions", params![])?;
+        Ok(())
     }
 }
 
@@ -556,6 +568,37 @@ mod tests {
 
         storage.save_session(r#"{"version":2}"#, 2_000)?;
         assert_eq!(storage.load_session()?.as_deref(), Some(r#"{"version":2}"#));
+        Ok(())
+    }
+
+    #[test]
+    fn clear_history_removes_all_rows_and_returns_count() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+        assert_eq!(storage.clear_history()?, 0);
+
+        storage.record_visit("https://docs.rs", "Docs.rs", 100)?;
+        storage.record_visit("https://github.com", "GitHub", 200)?;
+        // Updating existing URL keeps row count at 2.
+        storage.record_visit("https://docs.rs", "Docs.rs", 300)?;
+
+        let deleted = storage.clear_history()?;
+        assert_eq!(deleted, 2);
+        assert!(storage.search_history("", 10)?.is_empty());
+        assert_eq!(storage.clear_history()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_session_removes_saved_snapshot() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+        storage.clear_session()?;
+        assert!(storage.load_session()?.is_none());
+
+        storage.save_session(r#"{"version":1}"#, 1_000)?;
+        assert!(storage.load_session()?.is_some());
+
+        storage.clear_session()?;
+        assert!(storage.load_session()?.is_none());
         Ok(())
     }
 

@@ -27,6 +27,10 @@ pub struct Config {
     pub adblock_list_urls: Vec<String>,
     /// Opera-style bang keyword search templates keyed by short token (e.g. `"g"`, `"gh"`).
     pub bangs: BTreeMap<String, String>,
+    /// Restores open tabs from the previous normal session on startup.
+    pub restore_session: bool,
+    /// UI appearance preference: `"system"`, `"light"`, or `"dark"`.
+    pub color_scheme: String,
 }
 
 impl Default for Config {
@@ -69,6 +73,8 @@ impl Default for Config {
                 .map(|url| (*url).to_string())
                 .collect(),
             bangs,
+            restore_session: true,
+            color_scheme: "system".to_string(),
         }
     }
 }
@@ -168,6 +174,8 @@ mod tests {
         assert_eq!(cfg.default_search_url, "https://duckduckgo.com/?q={}");
         assert_eq!(cfg.hibernation_timeout_secs, 900);
         assert!(!cfg.disable_dmabuf);
+        assert!(cfg.restore_session);
+        assert_eq!(cfg.color_scheme, "system");
         assert_eq!(cfg.bangs.len(), 6);
         assert_eq!(
             cfg.bangs.get("g").map(String::as_str),
@@ -214,6 +222,8 @@ mod tests {
             default_search_url: "https://kagi.com/search?q={}".to_string(),
             hibernation_timeout_secs: 1800,
             disable_dmabuf: true,
+            restore_session: false,
+            color_scheme: "dark".to_string(),
             ..Config::default()
         };
         cfg.bangs.insert(
@@ -248,6 +258,10 @@ hibernation_timeout_secs = 420
         assert_eq!(loaded.homepage, defaults.homepage);
         assert_eq!(loaded.default_search_url, defaults.default_search_url);
         assert_eq!(loaded.bangs, defaults.bangs);
+        assert!(loaded.restore_session);
+        assert_eq!(loaded.color_scheme, "system");
+        assert_eq!(loaded.restore_session, defaults.restore_session);
+        assert_eq!(loaded.color_scheme, defaults.color_scheme);
         Ok(())
     }
 

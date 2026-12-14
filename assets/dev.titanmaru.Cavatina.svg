@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#202534"/>
+      <stop offset="100%" stop-color="#161922"/>
+    </linearGradient>
+    <linearGradient id="cGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2F5FA"/>
+      <stop offset="100%" stop-color="#C5D1E8"/>
+    </linearGradient>
+    <filter id="dropShadow" x="-10%" y="-10%" width="125%" height="125%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle Base -->
+  <rect x="8" y="8" width="112" height="112" rx="28" ry="28" fill="url(#bgGrad)" stroke="#303A52" stroke-width="1.5" filter="url(#dropShadow)"/>
+
+  <!-- Subtle inner highlight line -->
+  <rect x="9.5" y="9.5" width="109" height="109" rx="26.5" ry="26.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
+
+  <!-- Center Emblem Group -->
+  <g transform="translate(64, 64)">
+    <!-- Stylized C / Browser Arc -->
+    <path d="M 28 -18 
+             A 34 34 0 1 0 28 18" 
+          fill="none" stroke="url(#cGrad)" stroke-width="10" stroke-linecap="round"/>
+
+    <!-- Sound wave / compass accent arc -->
+    <path d="M 12 -28
+             A 30 30 0 0 1 36 0
+             A 30 30 0 0 1 12 28"
+          fill="none" stroke="#5C9DFF" stroke-width="4" stroke-linecap="round" opacity="0.85"/>
+
+    <!-- Sapphire Compass Needle / Accent Dot -->
+    <circle cx="36" cy="0" r="6" fill="#5C9DFF"/>
+    <circle cx="36" cy="0" r="2.5" fill="#FFFFFF"/>
+  </g>
+</svg>

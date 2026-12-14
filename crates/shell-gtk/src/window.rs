@@ -9,7 +9,9 @@ use crate::downloads::DownloadsManager;
 use crate::find_bar::FindBar;
 use crate::hover_pill::HoverUrlPill;
 use crate::permissions::PermissionBar;
+use crate::prefs_ui::show_preferences_dialog;
 use crate::quick_switcher::{OpenTabSnapshot, QuickAction, show_quick_switcher};
+use crate::side_panel::SidePanel;
 use adw::prelude::*;
 use browser_core::config::SPEED_DIAL_URL;
 use browser_core::{
@@ -23,6 +25,9 @@ const SPEED_DIAL_TEMPLATE: &str = include_str!("speeddial.html");
 const DEFAULT_WIDTH: i32 = 1280;
 const DEFAULT_HEIGHT: i32 = 820;
 const HIBERNATION_SWEEP_INTERVAL_SECS: u32 = 30;
+const ZOOM_STEP: f64 = 0.1;
+const MIN_ZOOM: f64 = 0.25;
+const MAX_ZOOM: f64 = 5.0;
 
 thread_local! {
     static WEBKIT_RUNTIME_INITIALIZED: Cell<bool> = const { Cell::new(false) };
@@ -37,12 +42,37 @@ pub enum WindowMode {
     Private,
 }
 
+/// Handle allowing `GApplication::open` to open external `http`/`https` links in this window.
+#[derive(Clone)]
+pub struct WindowUrlOpener {
+    open_fn: Rc<dyn Fn(&str)>,
+}
+
+impl WindowUrlOpener {
+    /// Opens `url` in a new tab inside the associated browser window if allowed.
+    pub fn open_tab(&self, url: &str) {
+        (self.open_fn)(url);
+    }
+}
+
+/// Returns `true` only for `http://` or `https://` URLs with a non-empty host
+/// passed from external desktop apps via `.desktop` / `GApplication::open`.
+pub fn is_allowed_external_open_uri(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+}
+
 #[derive(Clone)]
 struct UiRefs {
     app: adw::Application,
     window: adw::ApplicationWindow,
     tab_view: adw::TabView,
     overview: adw::TabOverview,
+    split_view: adw::OverlaySplitView,
+    side_panel: SidePanel,
     omnibox: gtk4::Entry,
     back_btn: gtk4::Button,
     forward_btn: gtk4::Button,
@@ -55,7 +85,7 @@ struct UiRefs {
     adblock: AdblockManager,
     network_session: Option<webkit6::NetworkSession>,
     is_private: bool,
-    config: Rc<Config>,
+    config: Rc<RefCell<Config>>,
     storage: Rc<Storage>,
 }
 
@@ -75,23 +105,23 @@ struct BrowserState {
 }
 
 /// Builds a Cavatina browser window (normal persistent or private ephemeral) and opens
-/// restored session tabs (for normal windows) or the configured homepage / Speed Dial.
+/// restored session tabs (for normal windows when enabled) or the configured homepage / Speed Dial.
 pub fn build_window(
     app: &adw::Application,
-    config: Rc<Config>,
+    config: Rc<RefCell<Config>>,
     storage: Rc<Storage>,
     mode: WindowMode,
-) -> adw::ApplicationWindow {
+) -> (adw::ApplicationWindow, WindowUrlOpener) {
     build_window_with_adblock(app, config, storage, mode, None)
 }
 
 fn build_window_with_adblock(
     app: &adw::Application,
-    config: Rc<Config>,
+    config: Rc<RefCell<Config>>,
     storage: Rc<Storage>,
     mode: WindowMode,
     shared_adblock: Option<AdblockManager>,
-) -> adw::ApplicationWindow {
+) -> (adw::ApplicationWindow, WindowUrlOpener) {
     let is_private = mode == WindowMode::Private;
 
     init_webkit_once(&storage);
@@ -154,13 +184,14 @@ fn build_window_with_adblock(
     omnibox.add_css_class("cavatina-omnibox");
 
     let adblock = shared_adblock.unwrap_or_else(|| {
+        let cfg = config.borrow();
         let data_dir = Config::default_data_dir()
             .unwrap_or_else(|_| std::env::temp_dir().join("cavatina-data"));
         AdblockManager::new(
             data_dir.join("filters"),
             data_dir.join("webkit-filters"),
-            config.adblock_enabled,
-            config.adblock_list_urls.clone(),
+            cfg.adblock_enabled,
+            cfg.adblock_list_urls.clone(),
         )
     });
     let downloads = DownloadsManager::new(&window, network_session.as_ref());
@@ -257,18 +288,50 @@ fn build_window_with_adblock(
     toolbar_view.add_top_bar(permission_bar.widget());
     toolbar_view.set_content(Some(&content_overlay));
 
+    // Classic Opera F4 collapsible side panel (hidden by default, zero chrome when closed).
+    let split_view = adw::OverlaySplitView::new();
+    split_view.set_collapsed(true);
+    split_view.set_show_sidebar(false);
+    split_view.set_max_sidebar_width(300.0);
+    split_view.set_min_sidebar_width(260.0);
+    split_view.set_content(Some(&toolbar_view));
+
     let overview = adw::TabOverview::new();
     overview.set_view(Some(&tab_view));
     overview.set_enable_new_tab(true);
-    overview.set_child(Some(&toolbar_view));
+    overview.set_child(Some(&split_view));
 
     window.set_content(Some(&overview));
+
+    type PanelOpenCallback = Rc<dyn Fn(String)>;
+    let panel_open_callback: Rc<RefCell<Option<PanelOpenCallback>>> = Rc::new(RefCell::new(None));
+    let side_panel = {
+        let open_cb = Rc::clone(&panel_open_callback);
+        let split_weak = split_view.downgrade();
+        SidePanel::new(
+            Rc::clone(&storage),
+            is_private,
+            Rc::new(move |url| {
+                if let Some(cb) = open_cb.borrow().as_ref() {
+                    cb(url);
+                }
+            }),
+            Rc::new(move || {
+                if let Some(sv) = split_weak.upgrade() {
+                    sv.set_show_sidebar(false);
+                }
+            }),
+        )
+    };
+    split_view.set_sidebar(Some(side_panel.widget()));
 
     let ui = UiRefs {
         app: app.clone(),
         window: window.clone(),
         tab_view,
         overview,
+        split_view,
+        side_panel,
         omnibox,
         back_btn,
         forward_btn,
@@ -285,25 +348,53 @@ fn build_window_with_adblock(
         storage: Rc::clone(&storage),
     };
 
+    {
+        let state_for_panel = Rc::clone(&state);
+        let ui_for_panel = ui.clone();
+        *panel_open_callback.borrow_mut() = Some(Rc::new(move |url| {
+            if is_allowed_web_navigation_uri(&url) {
+                navigate_active_tab(&state_for_panel, &ui_for_panel, &url);
+                ui_for_panel.split_view.set_show_sidebar(false);
+            }
+        }));
+    }
+
     wire_tab_view(&state, &ui);
+    wire_tab_context_menu(&window, &state, &ui);
     wire_nav_controls(&state, &ui, &shield_btn, &tab_button, &new_tab_btn);
     wire_app_menu(&app_menu_btn, &downloads, &state, &ui);
     wire_shortcuts(&window, &state, &ui);
     wire_hibernation_timer(&state, &ui);
     wire_close_persistence(&window, &state, &ui);
 
-    if !is_private && restore_persisted_session(&state, &ui) {
+    let should_restore = !is_private && config.borrow().restore_session;
+    if should_restore && restore_persisted_session(&state, &ui) {
         tracing::info!("restored previous browser session");
     } else {
-        let initial_url = if is_private || config.homepage.trim().is_empty() {
-            SPEED_DIAL_URL
-        } else {
-            config.homepage.as_str()
+        let initial_url = {
+            let cfg = config.borrow();
+            if is_private || cfg.homepage.trim().is_empty() {
+                SPEED_DIAL_URL.to_owned()
+            } else {
+                cfg.homepage.clone()
+            }
         };
-        open_new_tab(&state, &ui, initial_url, false);
+        open_new_tab(&state, &ui, &initial_url, false);
     }
 
-    window
+    let opener = {
+        let state_for_open = Rc::clone(&state);
+        let ui_for_open = ui.clone();
+        WindowUrlOpener {
+            open_fn: Rc::new(move |url: &str| {
+                if is_allowed_external_open_uri(url) {
+                    open_new_tab(&state_for_open, &ui_for_open, url, false);
+                }
+            }),
+        }
+    };
+
+    (window, opener)
 }
 
 fn init_webkit_once(storage: &Rc<Storage>) {
@@ -324,8 +415,6 @@ fn init_webkit_once(storage: &Rc<Storage>) {
 }
 
 fn configure_webkit_runtime() {
-    // Configure network-process memory pressure bounds before tabs spawn so caches
-    // stay fast without letting runaway tabs bloat RAM.
     let mut mem = webkit6::MemoryPressureSettings::new();
     mem.set_memory_limit(1536);
     mem.set_strict_threshold(0.85);
@@ -343,14 +432,11 @@ fn configure_webkit_runtime() {
 }
 
 fn configure_webview_settings(settings: &webkit6::Settings) {
-    // GPU compositing, canvas, WebGL, and instant back/forward page cache.
     settings.set_hardware_acceleration_policy(webkit6::HardwareAccelerationPolicy::Always);
     settings.set_enable_2d_canvas_acceleration(true);
     settings.set_enable_webgl(true);
     settings.set_enable_page_cache(true);
 
-    // Full modern media, WebAudio, and WebRTC/MediaStream (strictly gated by
-    // fail-closed PermissionBar via `connect_permission_request`) + site quirks.
     settings.set_enable_media(true);
     settings.set_enable_mediasource(true);
     settings.set_enable_media_capabilities(true);
@@ -359,7 +445,6 @@ fn configure_webview_settings(settings: &webkit6::Settings) {
     settings.set_enable_webrtc(true);
     settings.set_enable_site_specific_quirks(true);
 
-    // Native UX + security hygiene.
     settings.set_enable_smooth_scrolling(true);
     settings.set_enable_back_forward_navigation_gestures(true);
     settings.set_enable_developer_extras(true);
@@ -457,6 +542,75 @@ fn should_persist_session(is_private: bool) -> bool {
     !is_private
 }
 
+fn extract_zoom_origin(uri: &str) -> Option<String> {
+    let parsed = url::Url::parse(uri).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str().filter(|h| !h.is_empty())?;
+    Some(parsed.origin().ascii_serialization())
+}
+
+fn step_zoom_level(current: f64, delta: f64) -> f64 {
+    let next = ((current + delta) * 100.0).round() / 100.0;
+    next.clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+fn adjust_active_zoom(
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+    new_level: Option<f64>,
+    delta: f64,
+) {
+    let Some(view) = active_webview(state, ui) else {
+        return;
+    };
+    let target = new_level
+        .unwrap_or_else(|| step_zoom_level(view.zoom_level(), delta))
+        .clamp(MIN_ZOOM, MAX_ZOOM);
+    view.set_zoom_level(target);
+
+    if !ui.is_private
+        && let Some(uri) = view.uri()
+        && let Some(origin) = extract_zoom_origin(uri.as_str())
+        && let Err(err) = ui.storage.set_site_zoom(&origin, target)
+    {
+        tracing::warn!(%err, %origin, "failed to save per-site zoom");
+    }
+}
+
+fn apply_saved_site_zoom(view: &webkit6::WebView, storage: &Storage, uri: &str) {
+    let Some(origin) = extract_zoom_origin(uri) else {
+        return;
+    };
+    match storage.get_site_prefs(&origin) {
+        Ok(Some(prefs)) => {
+            if (view.zoom_level() - prefs.zoom_level).abs() > 0.001 {
+                view.set_zoom_level(prefs.zoom_level);
+            }
+        }
+        Ok(None) => {
+            if (view.zoom_level() - 1.0).abs() > 0.001 {
+                view.set_zoom_level(1.0);
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, %origin, "failed to load per-site zoom");
+        }
+    }
+}
+
+fn toggle_side_panel(ui: &UiRefs) {
+    let next = !ui.split_view.shows_sidebar();
+    if next {
+        ui.side_panel.refresh();
+    }
+    ui.split_view.set_show_sidebar(next);
+    if next {
+        ui.side_panel.focus_search();
+    }
+}
+
 fn persist_session_if_normal(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     if !should_persist_session(ui.is_private) {
         return;
@@ -506,7 +660,6 @@ fn restore_persisted_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) -> 
             id
         };
 
-        // Keep restored background tabs hibernated until focused so startup stays instant.
         let page = attach_tab_page(
             state,
             ui,
@@ -530,6 +683,135 @@ fn restore_persisted_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) -> 
     }
 
     true
+}
+
+fn wire_tab_context_menu(
+    window: &adw::ApplicationWindow,
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+) {
+    let menu = gtk4::gio::Menu::new();
+    menu.append(Some("Pin / Unpin Tab"), Some("tab.toggle-pin"));
+    menu.append(Some("Mute / Unmute Tab"), Some("tab.toggle-mute"));
+    menu.append(Some("Duplicate Tab"), Some("tab.duplicate"));
+    menu.append(Some("Close Other Tabs"), Some("tab.close-others"));
+    ui.tab_view.set_menu_model(Some(&menu));
+
+    let target_page: Rc<RefCell<Option<adw::TabPage>>> = Rc::new(RefCell::new(None));
+
+    let actions = gtk4::gio::SimpleActionGroup::new();
+
+    let close_others_action = gtk4::gio::SimpleAction::new("close-others", None);
+    {
+        let target_page = Rc::clone(&target_page);
+        let tab_view = ui.tab_view.clone();
+        close_others_action.connect_activate(move |_, _| {
+            let Some(keep) = target_page.borrow().clone() else {
+                return;
+            };
+            let mut to_close = Vec::new();
+            for i in 0..tab_view.n_pages() {
+                let page = tab_view.nth_page(i);
+                if page != keep && !page.is_pinned() {
+                    to_close.push(page);
+                }
+            }
+            for page in to_close {
+                tab_view.close_page(&page);
+            }
+        });
+    }
+    actions.add_action(&close_others_action);
+
+    let toggle_pin_action = gtk4::gio::SimpleAction::new("toggle-pin", None);
+    {
+        let target_page = Rc::clone(&target_page);
+        let state = Rc::clone(state);
+        let ui = ui.clone();
+        toggle_pin_action.connect_activate(move |_, _| {
+            let Some(page) = target_page.borrow().clone() else {
+                return;
+            };
+            let next_pinned = !page.is_pinned();
+            ui.tab_view.set_page_pinned(&page, next_pinned);
+            {
+                let mut st = state.borrow_mut();
+                if let Some(&tab_id) = st.page_to_tab.get(&page) {
+                    let _ = st.workspace_manager.toggle_pin(tab_id);
+                }
+            }
+            persist_session_if_normal(&state, &ui);
+        });
+    }
+    actions.add_action(&toggle_pin_action);
+
+    let toggle_mute_action = gtk4::gio::SimpleAction::new("toggle-mute", None);
+    {
+        let target_page = Rc::clone(&target_page);
+        let state = Rc::clone(state);
+        toggle_mute_action.connect_activate(move |_, _| {
+            let Some(page) = target_page.borrow().clone() else {
+                return;
+            };
+            let webview = {
+                let st = state.borrow();
+                st.page_to_tab
+                    .get(&page)
+                    .and_then(|id| st.pages.get(id))
+                    .and_then(|entry| entry.webview.borrow().clone())
+            };
+            if let Some(view) = webview {
+                let next_muted = !view.is_muted();
+                view.set_is_muted(next_muted);
+                if next_muted {
+                    page.set_indicator_icon(Some(&gtk4::gio::ThemedIcon::new(
+                        "audio-volume-muted-symbolic",
+                    )));
+                } else {
+                    page.set_indicator_icon(gtk4::gio::Icon::NONE);
+                }
+            }
+        });
+    }
+    actions.add_action(&toggle_mute_action);
+
+    let duplicate_action = gtk4::gio::SimpleAction::new("duplicate", None);
+    {
+        let target_page = Rc::clone(&target_page);
+        let state = Rc::clone(state);
+        let ui = ui.clone();
+        duplicate_action.connect_activate(move |_, _| {
+            let Some(page) = target_page.borrow().clone() else {
+                return;
+            };
+            let url = {
+                let st = state.borrow();
+                st.page_to_tab.get(&page).and_then(|&tab_id| {
+                    st.workspace_manager
+                        .active_workspace()
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| t.url.clone())
+                })
+            };
+            if let Some(url) = url {
+                open_new_tab(&state, &ui, &url, false);
+            }
+        });
+    }
+    actions.add_action(&duplicate_action);
+
+    window.insert_action_group("tab", Some(&actions));
+
+    {
+        let target_page = Rc::clone(&target_page);
+        let close_others = close_others_action;
+        ui.tab_view.connect_setup_menu(move |view, page| {
+            *target_page.borrow_mut() = page.cloned();
+            close_others.set_enabled(view.n_pages() > 1);
+        });
+    }
 }
 
 fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
@@ -627,11 +909,6 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
 }
 
 fn wire_hibernation_timer(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
-    let timeout_secs = ui.config.hibernation_timeout_secs;
-    if timeout_secs == 0 {
-        return;
-    }
-
     let state = Rc::clone(state);
     let ui_clone = ui.clone();
     let window_weak = ui.window.downgrade();
@@ -640,7 +917,10 @@ fn wire_hibernation_timer(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
         if window_weak.upgrade().is_none() {
             return gtk4::glib::ControlFlow::Break;
         }
-        hibernate_tabs(&state, &ui_clone, timeout_secs);
+        let timeout_secs = ui_clone.config.borrow().hibernation_timeout_secs;
+        if timeout_secs > 0 {
+            hibernate_tabs(&state, &ui_clone, timeout_secs);
+        }
         gtk4::glib::ControlFlow::Continue
     });
 }
@@ -693,8 +973,6 @@ fn hibernate_tabs(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, timeout_secs: 
 }
 
 fn hibernate_tab_entry(entry: &TabEntry, title: &str) {
-    // Snapshot Back/Forward history + scroll state in RAM before dropping the WebView
-    // so waking restores the tab seamlessly while WebKit releases WebProcess memory.
     if let Some(old_view) = entry.webview.borrow_mut().take() {
         *entry.session_state.borrow_mut() = old_view.session_state();
     }
@@ -868,8 +1146,12 @@ fn wire_nav_controls(
         let ui_clone = ui.clone();
         ui.omnibox.connect_activate(move |entry| {
             let raw = entry.text();
-            let action = OmniboxInput::resolve(raw.as_str(), &ui_clone.config);
-            let target = action.target_url().to_owned();
+            let target = {
+                let cfg = ui_clone.config.borrow();
+                OmniboxInput::resolve(raw.as_str(), &cfg)
+                    .target_url()
+                    .to_owned()
+            };
             navigate_active_tab(&state, &ui_clone, &target);
         });
     }
@@ -956,6 +1238,15 @@ fn wire_app_menu(
         ));
     }
     {
+        let ui = ui.clone();
+        list.append(&build_menu_item(
+            "Side Panel",
+            Some("F4"),
+            &popover,
+            move || toggle_side_panel(&ui),
+        ));
+    }
+    {
         let find_bar = ui.find_bar.clone();
         list.append(&build_menu_item(
             "Find in Page…",
@@ -973,6 +1264,17 @@ fn wire_app_menu(
 
     list.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
+    {
+        let ui = ui.clone();
+        list.append(&build_menu_item(
+            "Preferences…",
+            Some("Ctrl+,"),
+            &popover,
+            move || {
+                show_preferences_dialog(&ui.window, Rc::clone(&ui.config), Rc::clone(&ui.storage));
+            },
+        ));
+    }
     {
         let state = Rc::clone(state);
         let ui = ui.clone();
@@ -1029,7 +1331,7 @@ fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, target: &
 }
 
 fn open_private_window(ui: &UiRefs) {
-    let win = build_window_with_adblock(
+    let (win, _) = build_window_with_adblock(
         &ui.app,
         Rc::clone(&ui.config),
         Rc::clone(&ui.storage),
@@ -1143,6 +1445,36 @@ fn wire_shortcuts(window: &adw::ApplicationWindow, state: &Rc<RefCell<BrowserSta
             return gtk4::glib::Propagation::Stop;
         }
 
+        if ctrl_only && key == gtk4::gdk::Key::comma {
+            show_preferences_dialog(&ui.window, Rc::clone(&ui.config), Rc::clone(&ui.storage));
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if relevant.is_empty() && key == gtk4::gdk::Key::F4 {
+            toggle_side_panel(&ui);
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if (ctrl_only || ctrl_shift)
+            && matches!(
+                key,
+                gtk4::gdk::Key::plus | gtk4::gdk::Key::equal | gtk4::gdk::Key::KP_Add
+            )
+        {
+            adjust_active_zoom(&state, &ui, None, ZOOM_STEP);
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if ctrl_only && matches!(key, gtk4::gdk::Key::minus | gtk4::gdk::Key::KP_Subtract) {
+            adjust_active_zoom(&state, &ui, None, -ZOOM_STEP);
+            return gtk4::glib::Propagation::Stop;
+        }
+
+        if ctrl_only && matches!(key, gtk4::gdk::Key::_0 | gtk4::gdk::Key::KP_0) {
+            adjust_active_zoom(&state, &ui, Some(1.0), 0.0);
+            return gtk4::glib::Propagation::Stop;
+        }
+
         if ctrl_only && matches!(key, gtk4::gdk::Key::k | gtk4::gdk::Key::K) {
             open_quick_switcher(&state, &ui);
             return gtk4::glib::Propagation::Stop;
@@ -1186,9 +1518,15 @@ fn wire_shortcuts(window: &adw::ApplicationWindow, state: &Rc<RefCell<BrowserSta
             return gtk4::glib::Propagation::Stop;
         }
 
-        if relevant.is_empty() && key == gtk4::gdk::Key::Escape && ui.find_bar.is_open() {
-            ui.find_bar.close();
-            return gtk4::glib::Propagation::Stop;
+        if relevant.is_empty() && key == gtk4::gdk::Key::Escape {
+            if ui.find_bar.is_open() {
+                ui.find_bar.close();
+                return gtk4::glib::Propagation::Stop;
+            }
+            if ui.split_view.shows_sidebar() {
+                ui.split_view.set_show_sidebar(false);
+                return gtk4::glib::Propagation::Stop;
+            }
         }
 
         if ctrl_only && matches!(key, gtk4::gdk::Key::l | gtk4::gdk::Key::L) {
@@ -1486,6 +1824,10 @@ fn connect_webview_signals(
     state: &Rc<RefCell<BrowserState>>,
     ui: &UiRefs,
 ) {
+    webview.connect_load_failed_with_tls_errors(move |view, failing_uri, _cert, errors| {
+        crate::tls_error::handle_tls_load_error(view, failing_uri, errors)
+    });
+
     {
         let permission_bar = ui.permission_bar.clone();
         webview.connect_permission_request(move |view, request| {
@@ -1540,9 +1882,13 @@ fn connect_webview_signals(
 
     {
         let committed_document = Rc::clone(&committed_document);
-        webview.connect_load_changed(move |_view, event| {
+        let storage = Rc::clone(&ui.storage);
+        webview.connect_load_changed(move |view, event| {
             if event == webkit6::LoadEvent::Committed {
                 committed_document.set(true);
+                if let Some(uri) = view.uri() {
+                    apply_saved_site_zoom(view, &storage, uri.as_str());
+                }
             }
         });
     }
@@ -1659,7 +2005,6 @@ fn connect_webview_signals(
             let raw_title = view.title().map(|t| t.to_string()).unwrap_or_default();
             let title = display_title_for_uri(&uri, &raw_title);
 
-            // Auto-deny any pending permission prompt on cross-origin navigation.
             let current_origin = url::Url::parse(&uri)
                 .ok()
                 .map(|u| u.origin().ascii_serialization());
@@ -1845,6 +2190,35 @@ mod tests {
                 "expected URI to be blocked: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn external_open_uri_accepts_only_http_and_https() {
+        assert!(is_allowed_external_open_uri("https://github.com/titanmaru"));
+        assert!(is_allowed_external_open_uri("http://localhost:3000/docs"));
+        assert!(!is_allowed_external_open_uri("file:///etc/passwd"));
+        assert!(!is_allowed_external_open_uri("javascript:alert(1)"));
+        assert!(!is_allowed_external_open_uri("cavatina://speeddial"));
+        assert!(!is_allowed_external_open_uri(""));
+    }
+
+    #[test]
+    fn zoom_origin_and_step_clamping_work_cleanly() {
+        assert_eq!(
+            extract_zoom_origin("https://docs.rs/tokio/latest/tokio/"),
+            Some("https://docs.rs".to_string())
+        );
+        assert_eq!(
+            extract_zoom_origin("http://localhost:8080/app"),
+            Some("http://localhost:8080".to_string())
+        );
+        assert_eq!(extract_zoom_origin("cavatina://speeddial"), None);
+        assert_eq!(extract_zoom_origin("file:///tmp/a.html"), None);
+
+        assert!((step_zoom_level(1.0, ZOOM_STEP) - 1.1).abs() < 1e-6);
+        assert!((step_zoom_level(1.0, -ZOOM_STEP) - 0.9).abs() < 1e-6);
+        assert!((step_zoom_level(0.25, -ZOOM_STEP) - MIN_ZOOM).abs() < 1e-6);
+        assert!((step_zoom_level(5.0, ZOOM_STEP) - MAX_ZOOM).abs() < 1e-6);
     }
 
     #[test]

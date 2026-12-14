@@ -7,8 +7,14 @@ homepage = "cavatina://speeddial"
 # Default search engine URL template (`{}` is replaced with the percent-encoded query).
 default_search_url = "https://duckduckgo.com/?q={}"
 
-# Inactivity duration in seconds before background tabs are eligible for hibernation.
+# Inactivity duration in seconds before background tabs are eligible for hibernation (0 disables).
 hibernation_timeout_secs = 900
+
+# Reopen tabs from your previous normal session on startup.
+restore_session = true
+
+# UI appearance preference: "system", "light", or "dark".
+color_scheme = "system"
 
 # Set to true if GPU drivers misbehave with WebKitGTK DMA-BUF rendering.
 # When true, Cavatina logs a reminder to launch with WEBKIT_DISABLE_DMABUF_RENDERER=1.

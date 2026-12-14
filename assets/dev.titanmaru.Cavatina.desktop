@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Cavatina
+GenericName=Web Browser
+Comment=Fast, minimal Rust web browser with native iPhone passkeys
+Exec=cavatina %U
+Icon=dev.titanmaru.Cavatina
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=dev.titanmaru.Cavatina
+Actions=new-private-window;
+
+[Desktop Action new-private-window]
+Name=New Private Window
+Exec=cavatina --private
