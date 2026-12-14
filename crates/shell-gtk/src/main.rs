@@ -7,6 +7,7 @@ mod omnibox_popup;
 mod permissions;
 mod prefs_ui;
 mod quick_switcher;
+mod session_restore_page;
 mod side_panel;
 mod tls_error;
 mod webauthn;
@@ -37,6 +38,7 @@ fn main() -> gtk4::glib::ExitCode {
         return gtk4::glib::ExitCode::FAILURE;
     };
     let storage = Rc::new(storage);
+    let session_coord = Rc::new(window::SessionCoordinator::new(Rc::clone(&storage)));
 
     let app = adw::Application::builder()
         .application_id(APP_ID)
@@ -65,7 +67,9 @@ fn main() -> gtk4::glib::ExitCode {
 
     {
         let config_for_startup = Rc::clone(&config);
+        let session_coord_for_startup = Rc::clone(&session_coord);
         app.connect_startup(move |_| {
+            session_coord_for_startup.initialize_on_startup();
             prefs_ui::apply_color_scheme(&config_for_startup.borrow().color_scheme);
 
             let provider = gtk4::CssProvider::new();
@@ -83,11 +87,19 @@ fn main() -> gtk4::glib::ExitCode {
         });
     }
 
+    {
+        let session_coord_for_shutdown = Rc::clone(&session_coord);
+        app.connect_shutdown(move |_| {
+            session_coord_for_shutdown.mark_clean_shutdown();
+        });
+    }
+
     let primary_opener: Rc<RefCell<Option<window::WindowUrlOpener>>> = Rc::new(RefCell::new(None));
 
     {
         let config = Rc::clone(&config);
         let storage = Rc::clone(&storage);
+        let session_coord = Rc::clone(&session_coord);
         let start_private = Rc::clone(&start_private);
         let primary_opener = Rc::clone(&primary_opener);
         app.connect_activate(move |app| {
@@ -103,6 +115,7 @@ fn main() -> gtk4::glib::ExitCode {
                     app,
                     Rc::clone(&config),
                     Rc::clone(&storage),
+                    Rc::clone(&session_coord),
                     window::WindowMode::Private,
                 );
                 win.present();
@@ -114,20 +127,20 @@ fn main() -> gtk4::glib::ExitCode {
                 return;
             }
 
-            let (win, opener) = window::build_window(
+            let opener = window::launch_startup_windows(
                 app,
                 Rc::clone(&config),
                 Rc::clone(&storage),
-                window::WindowMode::Normal,
+                Rc::clone(&session_coord),
             );
             *primary_opener.borrow_mut() = Some(opener);
-            win.present();
         });
     }
 
     {
         let config = Rc::clone(&config);
         let storage = Rc::clone(&storage);
+        let session_coord = Rc::clone(&session_coord);
         let primary_opener = Rc::clone(&primary_opener);
         app.connect_open(move |app, files, _hint| {
             let uris: Vec<String> = files
@@ -137,14 +150,13 @@ fn main() -> gtk4::glib::ExitCode {
                 .collect();
 
             if primary_opener.borrow().is_none() || app.active_window().is_none() {
-                let (win, opener) = window::build_window(
+                let opener = window::launch_startup_windows(
                     app,
                     Rc::clone(&config),
                     Rc::clone(&storage),
-                    window::WindowMode::Normal,
+                    Rc::clone(&session_coord),
                 );
                 *primary_opener.borrow_mut() = Some(opener);
-                win.present();
             }
 
             if let Some(opener) = primary_opener.borrow().as_ref() {

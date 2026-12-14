@@ -33,6 +33,12 @@ pub struct SitePrefs {
     pub zoom_level: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupSessionState {
+    pub crashed: bool,
+    pub last_session_json: Option<String>,
+}
+
 pub struct Storage {
     conn: Connection,
 }
@@ -91,6 +97,17 @@ impl Storage {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 payload TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS last_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                payload TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
             ",
         )?;
@@ -346,6 +363,117 @@ impl Storage {
     pub fn clear_session(&self) -> Result<()> {
         self.conn.execute("DELETE FROM sessions", params![])?;
         Ok(())
+    }
+
+    /// Persists the previous-session JSON snapshot as row `id = 1` in `last_session`.
+    pub fn save_last_session(&self, json: &str, timestamp: i64) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO last_session (id, payload, updated_at)
+            VALUES (1, ?1, ?2)
+            ON CONFLICT(id) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+            ",
+            params![json, timestamp],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the previous-session JSON snapshot, if any.
+    pub fn load_last_session(&self) -> Result<Option<String>> {
+        let payload = self
+            .conn
+            .query_row(
+                "SELECT payload FROM last_session WHERE id = 1",
+                params![],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload)
+    }
+
+    /// Clears the saved previous-session snapshot.
+    pub fn clear_last_session(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM last_session", params![])?;
+        Ok(())
+    }
+
+    /// Records whether the browser exited cleanly (`"1"`) or is running/unclean (`"0"`).
+    pub fn set_clean_exit(&self, clean: bool) -> Result<()> {
+        let value = if clean { "1" } else { "0" };
+        self.conn.execute(
+            "
+            INSERT INTO app_state (key, value)
+            VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            ",
+            params!["clean_exit", value],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `true` if `clean_exit` is missing or `"1"`, and `false` if `"0"`.
+    pub fn was_clean_exit(&self) -> Result<bool> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?1",
+                params!["clean_exit"],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.as_deref() != Some("0"))
+    }
+
+    /// Atomically evaluates startup crash state, promotes any non-empty live session into
+    /// `last_session`, and marks the current run as unclean until shutdown.
+    pub fn begin_session_startup(&self, timestamp: i64) -> Result<StartupSessionState> {
+        let tx = TxGuard::begin_immediate(&self.conn)?;
+
+        let crashed = !self.was_clean_exit()?;
+        if let Some(current) = self.load_session()?
+            && !current.trim().is_empty()
+        {
+            self.save_last_session(&current, timestamp)?;
+        }
+        self.set_clean_exit(false)?;
+        let last_session_json = self.load_last_session()?;
+
+        tx.commit()?;
+        Ok(StartupSessionState {
+            crashed,
+            last_session_json,
+        })
+    }
+}
+
+struct TxGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> TxGuard<'a> {
+    fn begin_immediate(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
     }
 }
 
@@ -653,6 +781,61 @@ mod tests {
 
         let file_mode = std::fs::metadata(&db_path)?.permissions().mode();
         assert_eq!(file_mode & 0o077, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn begin_session_startup_handles_first_run_clean_exit_and_crash() -> TestResult {
+        let storage = Storage::open_in_memory()?;
+
+        // First run: no clean_exit row yet -> not crashed, no last_session.
+        assert!(storage.was_clean_exit()?);
+        let first = storage.begin_session_startup(1_000)?;
+        assert_eq!(
+            first,
+            StartupSessionState {
+                crashed: false,
+                last_session_json: None,
+            }
+        );
+        assert!(!storage.was_clean_exit()?);
+
+        // Save live session and perform clean shutdown.
+        let session_one = r#"{"version":2,"windows":[],"active_window_index":0}"#;
+        storage.save_session(session_one, 1_100)?;
+        storage.set_clean_exit(true)?;
+        assert!(storage.was_clean_exit()?);
+
+        // Next startup after clean shutdown: crashed == false, last_session promoted.
+        let second = storage.begin_session_startup(2_000)?;
+        assert_eq!(
+            second,
+            StartupSessionState {
+                crashed: false,
+                last_session_json: Some(session_one.to_owned()),
+            }
+        );
+        assert!(!storage.was_clean_exit()?);
+
+        // Overwrite live session during second run while last_session preserves session_one.
+        let session_two =
+            r#"{"version":2,"windows":[{"tabs":[],"active_index":0}],"active_window_index":0}"#;
+        storage.save_session(session_two, 2_100)?;
+        assert_eq!(storage.load_session()?.as_deref(), Some(session_two));
+        assert_eq!(storage.load_last_session()?.as_deref(), Some(session_one));
+
+        // Simulate unexpected quit (do NOT call set_clean_exit(true)).
+        let third = storage.begin_session_startup(3_000)?;
+        assert_eq!(
+            third,
+            StartupSessionState {
+                crashed: true,
+                last_session_json: Some(session_two.to_owned()),
+            }
+        );
+
+        storage.clear_last_session()?;
+        assert!(storage.load_last_session()?.is_none());
         Ok(())
     }
 }

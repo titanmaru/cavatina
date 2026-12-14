@@ -16,7 +16,9 @@ const HISTORY_PRELOAD_LIMIT: usize = 200;
 pub enum QuickAction {
     FocusTab(TabId),
     Navigate(String),
+    NewWindow,
     NewPrivateWindow,
+    ReopenLastSession,
     ToggleAdblock,
     RefreshFilters,
     HibernateBackgroundTabs,
@@ -50,12 +52,24 @@ struct CommandDef {
     action: QuickAction,
 }
 
-const COMMANDS: [CommandDef; 6] = [
+const COMMANDS: [CommandDef; 8] = [
+    CommandDef {
+        title: "New Window",
+        subtitle: "Ctrl+N — Open a new browser window",
+        icon_name: "window-new-symbolic",
+        action: QuickAction::NewWindow,
+    },
     CommandDef {
         title: "New Private Window",
         subtitle: "Ctrl+Shift+N — Ephemeral session",
         icon_name: "window-new-symbolic",
         action: QuickAction::NewPrivateWindow,
+    },
+    CommandDef {
+        title: "Reopen All Windows from Last Session",
+        subtitle: "Restore windows and tabs from the previous session",
+        icon_name: "document-open-recent-symbolic",
+        action: QuickAction::ReopenLastSession,
     },
     CommandDef {
         title: "Toggle Ad & Tracker Blocker",
@@ -124,8 +138,13 @@ fn source_tag(source: SuggestionSource) -> u8 {
     }
 }
 
-fn build_command_items(cmd_query: &str, limit: usize) -> Vec<QuickItem> {
-    let candidates: Vec<OmniboxSuggestion> = COMMANDS
+fn build_command_items(cmd_query: &str, is_private: bool, limit: usize) -> Vec<QuickItem> {
+    let available: Vec<&CommandDef> = COMMANDS
+        .iter()
+        .filter(|cmd| !(is_private && cmd.action == QuickAction::ReopenLastSession))
+        .collect();
+
+    let candidates: Vec<OmniboxSuggestion> = available
         .iter()
         .map(|cmd| OmniboxSuggestion {
             title: cmd.title.to_string(),
@@ -138,7 +157,7 @@ fn build_command_items(cmd_query: &str, limit: usize) -> Vec<QuickItem> {
     rank_suggestions(cmd_query, &candidates, limit)
         .into_iter()
         .filter_map(|ranked| {
-            COMMANDS
+            available
                 .iter()
                 .find(|cmd| cmd.title == ranked.title)
                 .map(|cmd| QuickItem {
@@ -182,7 +201,7 @@ pub fn build_quick_items(
 
     let trimmed = query.trim();
     if let Some(cmd_raw) = trimmed.strip_prefix('>') {
-        return build_command_items(cmd_raw.trim(), limit);
+        return build_command_items(cmd_raw.trim(), is_private, limit);
     }
 
     let mut seen_urls: HashSet<&str> = HashSet::with_capacity(open_tabs.len() + bookmarks.len());
@@ -568,10 +587,12 @@ mod tests {
     #[test]
     fn command_mode_lists_and_filters_builtin_commands() {
         let all = build_quick_items(">", &[], &[], &[], false, 20);
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 8);
         assert!(all.iter().all(|item| item.badge == "Command"));
-        assert_eq!(all[0].action, QuickAction::NewPrivateWindow);
-        assert_eq!(all[5].action, QuickAction::OpenDevTools);
+        assert_eq!(all[0].action, QuickAction::NewWindow);
+        assert_eq!(all[1].action, QuickAction::NewPrivateWindow);
+        assert_eq!(all[2].action, QuickAction::ReopenLastSession);
+        assert_eq!(all[7].action, QuickAction::OpenDevTools);
 
         let priv_matches = build_quick_items("  >priv ", &[], &[], &[], false, 10);
         assert!(!priv_matches.is_empty());
@@ -585,6 +606,34 @@ mod tests {
             QuickAction::HibernateBackgroundTabs
         );
         assert_eq!(hiber_matches[0].badge, "Command");
+    }
+
+    #[test]
+    fn command_mode_new_window_and_reopen_session_isolation() {
+        let new_win = build_quick_items("> new window", &[], &[], &[], false, 10);
+        assert!(!new_win.is_empty());
+        assert_eq!(new_win[0].action, QuickAction::NewWindow);
+        assert_eq!(new_win[0].badge, "Command");
+
+        let reopen_normal = build_quick_items("> reopen", &[], &[], &[], false, 10);
+        assert!(!reopen_normal.is_empty());
+        assert_eq!(reopen_normal[0].action, QuickAction::ReopenLastSession);
+        assert_eq!(reopen_normal[0].badge, "Command");
+
+        let reopen_private = build_quick_items("> reopen", &[], &[], &[], true, 10);
+        assert!(
+            reopen_private
+                .iter()
+                .all(|item| item.action != QuickAction::ReopenLastSession)
+        );
+
+        let all_private = build_quick_items(">", &[], &[], &[], true, 20);
+        assert_eq!(all_private.len(), 7);
+        assert!(
+            all_private
+                .iter()
+                .all(|item| item.action != QuickAction::ReopenLastSession)
+        );
     }
 
     #[test]

@@ -16,8 +16,9 @@ pub use omnibox::{
     OmniboxAction, OmniboxInput, OmniboxSuggestion, SuggestionSource, rank_suggestions,
 };
 pub use session::{
-    MAX_SESSION_TABS, SESSION_SCHEMA_VERSION, SessionSnapshot, SessionTab, deserialize_session,
-    is_restorable_session_url, serialize_session,
+    MAX_SESSION_TABS, MultiWindowSessionSnapshot, SESSION_SCHEMA_VERSION, SessionSnapshot,
+    SessionTab, WindowSession, deserialize_multi_window_session, deserialize_session,
+    is_restorable_session_url, serialize_multi_window_session, serialize_session,
 };
-pub use storage::{Bookmark, HistoryEntry, SitePrefs, Storage};
+pub use storage::{Bookmark, HistoryEntry, SitePrefs, StartupSessionState, Storage};
 pub use workspace::{Tab, TabId, Workspace, WorkspaceId, WorkspaceManager};
