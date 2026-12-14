@@ -8,6 +8,7 @@ use webkit6::prelude::*;
 
 const REFRESH_STAMP_FILE: &str = ".refreshed";
 const REFRESH_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const PERIODIC_REFRESH_CHECK_SECS: u32 = 6 * 60 * 60;
 const MAX_ADBLOCK_SHARDS: usize = 32;
 
 struct AdblockState {
@@ -89,8 +90,31 @@ impl AdblockManager {
             });
         }
 
-        if !manager.list_urls.is_empty() && needs_refresh(&filter_cache_dir, REFRESH_MAX_AGE) {
-            manager.refresh_remote_lists();
+        if !manager.list_urls.is_empty() {
+            if needs_refresh(&filter_cache_dir, REFRESH_MAX_AGE) {
+                manager.refresh_remote_lists();
+            }
+
+            // Keep filter lists fresh automatically even when Cavatina stays open for days.
+            let weak_state = Rc::downgrade(&manager.state);
+            let periodic_cache_dir = filter_cache_dir;
+            let periodic_urls = manager.list_urls.clone();
+            let periodic_store = manager.store.clone();
+            gtk4::glib::timeout_add_seconds_local(PERIODIC_REFRESH_CHECK_SECS, move || {
+                let Some(state) = weak_state.upgrade() else {
+                    return gtk4::glib::ControlFlow::Break;
+                };
+                if needs_refresh(&periodic_cache_dir, REFRESH_MAX_AGE) {
+                    let mgr = Self {
+                        filter_cache_dir: periodic_cache_dir.clone(),
+                        list_urls: periodic_urls.clone(),
+                        store: periodic_store.clone(),
+                        state,
+                    };
+                    mgr.refresh_remote_lists();
+                }
+                gtk4::glib::ControlFlow::Continue
+            });
         }
 
         manager

@@ -974,18 +974,6 @@ fn wire_app_menu(
     list.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
     {
-        let adblock = ui.adblock.clone();
-        list.append(&build_menu_item(
-            "Refresh Adblock Lists",
-            None,
-            &popover,
-            move || adblock.refresh_remote_lists(),
-        ));
-    }
-
-    list.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-
-    {
         let state = Rc::clone(state);
         let ui = ui.clone();
         list.append(&build_menu_item(
