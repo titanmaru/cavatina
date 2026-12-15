@@ -1636,6 +1636,10 @@ fn wire_close_persistence(
     });
 }
 
+fn can_hibernate_tab_entry(is_recovery: bool, is_crashed: bool) -> bool {
+    !is_recovery && !is_crashed
+}
+
 fn hibernate_tabs(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, timeout_secs: u64) -> usize {
     let to_hibernate: Vec<(TabId, TabEntry, String)> = {
         let mut st = state.borrow_mut();
@@ -1645,6 +1649,9 @@ fn hibernate_tabs(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, timeout_secs: 
         ids.into_iter()
             .filter_map(|id| {
                 let entry = st.pages.get(&id)?.clone();
+                if !can_hibernate_tab_entry(entry.is_recovery.get(), entry.is_crashed.get()) {
+                    return None;
+                }
                 let title = st
                     .workspace_manager
                     .active_workspace()
@@ -1828,7 +1835,7 @@ fn clear_box_children(container: &gtk4::Box) {
 
 fn is_host_paused_for_window(ui: &UiRefs, host: &str) -> bool {
     if ui.is_private {
-        ui.private_paused_hosts.borrow().contains(host) || ui.adblock.is_host_paused(host)
+        ui.private_paused_hosts.borrow().contains(host)
     } else {
         ui.adblock.is_host_paused(host)
     }
@@ -1844,7 +1851,8 @@ fn sync_webview_adblock_for_uri(ui: &UiRefs, webview: &webkit6::WebView, uri: Op
     } else {
         false
     };
-    ui.adblock.sync_ucm_for_uri(&ucm, uri, force_paused);
+    ui.adblock
+        .sync_ucm_for_uri(&ucm, uri, force_paused, ui.is_private);
 }
 
 fn sync_shield_button_for_uri(ui: &UiRefs, uri: Option<&str>) {
@@ -1974,9 +1982,19 @@ fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
                         set.remove(&host_owned);
                     }
                     drop(set);
-                    if let Some(view) = active_webview(&state, &ui) {
+
+                    let live_views: Vec<webkit6::WebView> = {
+                        let st = state.borrow();
+                        st.pages
+                            .values()
+                            .filter_map(|entry| entry.webview.borrow().clone())
+                            .collect()
+                    };
+                    for view in live_views {
                         let uri = view.uri().map(|u| u.to_string());
                         sync_webview_adblock_for_uri(&ui, &view, uri.as_deref());
+                    }
+                    if let Some(view) = active_webview(&state, &ui) {
                         view.reload();
                     }
                 } else {
@@ -3008,7 +3026,8 @@ fn connect_webview_signals(
                     "Open Link in New Private Window",
                     None,
                 );
-                menu.insert(&item, 1);
+                let insert_pos = i32::try_from(menu.n_items().min(1)).unwrap_or(0);
+                menu.insert(&item, insert_pos);
             }
             false
         });
@@ -3118,8 +3137,12 @@ fn connect_webview_signals(
     {
         let committed_document = Rc::clone(&committed_document);
         let storage = Rc::clone(&ui.storage);
+        let ui_for_load = ui.clone();
         webview.connect_load_changed(move |view, event| {
-            if event == webkit6::LoadEvent::Committed {
+            if event == webkit6::LoadEvent::Started {
+                let uri = view.uri().map(|u| u.to_string());
+                sync_webview_adblock_for_uri(&ui_for_load, view, uri.as_deref());
+            } else if event == webkit6::LoadEvent::Committed {
                 committed_document.set(true);
                 if let Some(uri) = view.uri() {
                     apply_saved_site_zoom(view, &storage, uri.as_str());
@@ -3720,5 +3743,13 @@ mod tests {
         assert_eq!(copyable_page_url("cavatina://speeddial"), None);
         assert_eq!(copyable_page_url("about:blank"), None);
         assert_eq!(copyable_page_url(""), None);
+    }
+
+    #[test]
+    fn can_hibernate_tab_entry_skips_recovery_and_crashed_tabs() {
+        assert!(can_hibernate_tab_entry(false, false));
+        assert!(!can_hibernate_tab_entry(true, false));
+        assert!(!can_hibernate_tab_entry(false, true));
+        assert!(!can_hibernate_tab_entry(true, true));
     }
 }

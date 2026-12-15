@@ -16,6 +16,21 @@ struct AttachedManager {
     ucm: gtk4::glib::WeakRef<webkit6::UserContentManager>,
     host: Option<String>,
     force_paused: bool,
+    ignore_global_allowlist: bool,
+    filters_applied: bool,
+}
+
+/// Computes whether compiled adblock filters should be attached to a tab's `UserContentManager`.
+///
+/// Private windows pass `ignore_global_allowlist = true` so Normal-mode allowlist entries
+/// never leak into or weaken Private-window tracker blocking.
+pub fn should_apply_adblock_filters(
+    global_enabled: bool,
+    force_paused: bool,
+    ignore_global_allowlist: bool,
+    host_in_global_allowlist: bool,
+) -> bool {
+    global_enabled && !force_paused && (ignore_global_allowlist || !host_in_global_allowlist)
 }
 
 struct AdblockState {
@@ -134,53 +149,75 @@ impl AdblockManager {
     pub fn attach(&self, ucm: &webkit6::UserContentManager) {
         let mut st = self.state.borrow_mut();
         st.managers.retain(|entry| entry.ucm.upgrade().is_some());
+        let applied = st.enabled && !st.filters.is_empty();
         st.managers.push(AttachedManager {
             ucm: ucm.downgrade(),
             host: None,
             force_paused: false,
+            ignore_global_allowlist: false,
+            filters_applied: applied,
         });
-        if st.enabled {
+        if applied {
             for filter in &st.filters {
                 ucm.add_filter(filter);
             }
         }
     }
 
-    /// Updates the tracked host and ephemeral pause flag for `ucm`, adding or removing
-    /// compiled content filters immediately without recompiling shards.
+    /// Updates the tracked host and pause flags for `ucm`, adding or removing compiled
+    /// content filters only when the effective state changes (zero-cost no-op on SPA routes).
     pub fn sync_ucm_for_uri(
         &self,
         ucm: &webkit6::UserContentManager,
         uri: Option<&str>,
         force_paused: bool,
+        ignore_global_allowlist: bool,
     ) {
         let host = uri.and_then(extract_adblock_host);
-        let (should_apply, filters) = {
+        let action: Option<(bool, Vec<webkit6::UserContentFilter>)> = {
             let mut st = self.state.borrow_mut();
             st.managers.retain(|entry| entry.ucm.upgrade().is_some());
+            let host_in_allowlist = host.as_deref().is_some_and(|h| st.paused_hosts.contains(h));
+            let should_apply = should_apply_adblock_filters(
+                st.enabled,
+                force_paused,
+                ignore_global_allowlist,
+                host_in_allowlist,
+            );
+            let want_applied = should_apply && !st.filters.is_empty();
+
             if let Some(entry) = st
                 .managers
                 .iter_mut()
                 .find(|entry| entry.ucm.upgrade().as_ref() == Some(ucm))
             {
-                entry.host = host.clone();
+                entry.host = host;
                 entry.force_paused = force_paused;
+                entry.ignore_global_allowlist = ignore_global_allowlist;
+                if entry.filters_applied == want_applied {
+                    None
+                } else {
+                    entry.filters_applied = want_applied;
+                    Some((want_applied, st.filters.clone()))
+                }
             } else {
                 st.managers.push(AttachedManager {
                     ucm: ucm.downgrade(),
-                    host: host.clone(),
+                    host,
                     force_paused,
+                    ignore_global_allowlist,
+                    filters_applied: want_applied,
                 });
+                Some((want_applied, st.filters.clone()))
             }
-            let host_paused = host.as_deref().is_some_and(|h| st.paused_hosts.contains(h));
-            let active = st.enabled && !force_paused && !host_paused;
-            (active, st.filters.clone())
         };
 
-        ucm.remove_all_filters();
-        if should_apply {
-            for filter in &filters {
-                ucm.add_filter(filter);
+        if let Some((apply, filters)) = action {
+            ucm.remove_all_filters();
+            if apply {
+                for filter in &filters {
+                    ucm.add_filter(filter);
+                }
             }
         }
     }
@@ -334,19 +371,26 @@ impl AdblockManager {
         st.managers.retain(|entry| entry.ucm.upgrade().is_some());
         let enabled = st.enabled;
         let filters: Vec<webkit6::UserContentFilter> = st.filters.clone();
-        let targets: Vec<(webkit6::UserContentManager, bool)> = st
-            .managers
-            .iter()
-            .filter_map(|entry| {
-                let ucm = entry.ucm.upgrade()?;
-                let host_paused = entry
+        let has_filters = !filters.is_empty();
+        let paused_hosts = st.paused_hosts.clone();
+        let mut targets: Vec<(webkit6::UserContentManager, bool)> =
+            Vec::with_capacity(st.managers.len());
+        for entry in &mut st.managers {
+            if let Some(ucm) = entry.ucm.upgrade() {
+                let host_in_allowlist = entry
                     .host
                     .as_deref()
-                    .is_some_and(|h| st.paused_hosts.contains(h));
-                let active = enabled && !entry.force_paused && !host_paused;
-                Some((ucm, active))
-            })
-            .collect();
+                    .is_some_and(|h| paused_hosts.contains(h));
+                let active = should_apply_adblock_filters(
+                    enabled,
+                    entry.force_paused,
+                    entry.ignore_global_allowlist,
+                    host_in_allowlist,
+                );
+                entry.filters_applied = active && has_filters;
+                targets.push((ucm, active));
+            }
+        }
         drop(st);
 
         for (ucm, active) in targets {
@@ -448,5 +492,19 @@ mod tests {
         assert_eq!(extract_adblock_host("about:blank"), None);
         assert_eq!(extract_adblock_host("file:///etc/passwd"), None);
         assert_eq!(extract_adblock_host("https://"), None);
+    }
+
+    #[test]
+    fn should_apply_adblock_filters_isolates_private_windows_from_normal_allowlist() {
+        // Normal window: global on, not in allowlist -> active.
+        assert!(should_apply_adblock_filters(true, false, false, false));
+        // Normal window: host in persistent allowlist -> paused.
+        assert!(!should_apply_adblock_filters(true, false, false, true));
+        // Private window: ignores Normal allowlist -> stays active!
+        assert!(should_apply_adblock_filters(true, false, true, true));
+        // Private window: ephemeral per-window pause -> paused.
+        assert!(!should_apply_adblock_filters(true, true, true, false));
+        // Global disabled -> always off.
+        assert!(!should_apply_adblock_filters(false, false, true, false));
     }
 }

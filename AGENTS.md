@@ -6,7 +6,7 @@ Cavatina is a fast, minimal, Opera/Netscape-restomod web browser written in Rust
 ## Architecture & Module Map
 - **`crates/browser-core`** — Pure Rust with **zero** GTK, `libadwaita`, WebKitGTK, or CEF dependencies:
   - `config.rs`: TOML config (`~/.config/cavatina/config.toml`), search templates, Opera bangs, appearance, hibernation timeout, adblock list URLs.
-  - `storage.rs`: Bundled SQLite WAL DB (`~/.local/share/cavatina/browser.db`, `0700`/`0600` Unix perms) with idempotent migrations for `bookmarks`, `history`, `site_prefs`, `sessions` (live), `last_session`, and `app_state` (`clean_exit`).
+  - `storage.rs`: Bundled SQLite WAL DB (`~/.local/share/cavatina/browser.db`, `0700`/`0600` Unix perms) with idempotent migrations for `bookmarks`, `history`, `site_prefs`, `sessions` (live), `last_session`, `app_state` (`clean_exit`), and `adblock_allowlist`.
   - `session.rs`: Multi-window v2 session snapshots (`MultiWindowSessionSnapshot`, backward-compatible with legacy v1) with strict URL allowlist, BiDi title sanitization, and tab/window caps.
   - `workspace.rs`: Workspace, tab pinning, closed-tab reopen stack, and idle hibernation eligibility state machine.
   - `omnibox.rs`: URL/domain/bang resolver and fuzzy suggestion ranking.
@@ -20,7 +20,7 @@ Cavatina is a fast, minimal, Opera/Netscape-restomod web browser written in Rust
   - `session_restore_page.rs`: Native GTK4/`libadwaita` crash-recovery main page (zero WebView, zero JS bridge).
   - `omnibox_popup.rs`: Non-intrusive address-bar autocomplete dropdown (disabled in Private windows, exact row-ID history deletion).
   - `webauthn.rs` + `webauthn_shim.js`: Per-WebView 256-bit `BRIDGE_TOKEN` top-frame JS bridge and native `AdwDialog` QR modal.
-  - `adblock_ui.rs`, `bookmarks_ui.rs`, `downloads.rs`, `find_bar.rs`, `hover_pill.rs`, `permissions.rs`, `prefs_ui.rs`, `quick_switcher.rs`, `side_panel.rs`, `tls_error.rs`, `speeddial.html`, `style.css`.
+  - `adblock_ui.rs`, `bookmarks_ui.rs`, `downloads.rs`, `find_bar.rs`, `hover_pill.rs`, `permissions.rs`, `prefs_ui.rs`, `quick_switcher.rs`, `side_panel.rs`, `tab_crash.rs`, `tls_error.rs`, `speeddial.html`, `style.css`.
 - **`vendor/webauthn-authenticator-rs`** — Minimally patched MPL-2.0 copy of `webauthn-authenticator-rs` v0.6.3 (CTAP2 key `0x04` `userHandle`). Document any change in `vendor/webauthn-authenticator-rs/PATCHES.md`.
 
 ## Non-Negotiable Engineering & Security Standards
