@@ -824,7 +824,8 @@ fn build_window_with_startup(
         }
         _ => {
             let initial_url = initial_start_url(&ui);
-            open_new_tab(&state, &ui, &initial_url, false);
+            let focus_bar = omnibox_display_text_for_uri(&initial_url).is_empty();
+            open_new_tab(&state, &ui, &initial_url, focus_bar);
         }
     }
 
@@ -1196,7 +1197,7 @@ fn attach_recovery_page(
                 );
             }
             entry.tab_page.set_title(&title);
-            ui.omnibox_ac.set_programmatic_text(&target);
+            sync_omnibox_for_uri(&ui, &target);
             ui.bookmark_btn.sync_for_url(&target);
             let webview = wake_tab_if_needed(tab_id, &entry, &target, &state, &ui);
             webview.grab_focus();
@@ -1507,7 +1508,7 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
                 }
 
                 if entry.is_crashed.get() {
-                    ui_clone.omnibox_ac.set_programmatic_text(&url);
+                    sync_omnibox_for_uri(&ui_clone, &url);
                     ui_clone.bookmark_btn.sync_for_url(&url);
                     ui_clone.permission_bar.set_active_tab(None);
                     ui_clone.back_btn.set_sensitive(false);
@@ -1516,14 +1517,14 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
                     return;
                 }
 
-                ui_clone.omnibox_ac.set_programmatic_text(&url);
+                sync_omnibox_for_uri(&ui_clone, &url);
                 ui_clone.bookmark_btn.sync_for_url(&url);
                 ui_clone.permission_bar.set_active_tab(Some(tab_id));
                 sync_shield_button_for_uri(&ui_clone, Some(&url));
                 let webview = wake_tab_if_needed(tab_id, &entry, &url, &state, &ui_clone);
                 sync_nav_buttons(&webview, &ui_clone);
             } else {
-                ui_clone.omnibox_ac.set_programmatic_text(&url);
+                sync_omnibox_for_uri(&ui_clone, &url);
                 ui_clone.bookmark_btn.sync_for_url(&url);
                 ui_clone.permission_bar.set_active_tab(Some(tab_id));
                 sync_shield_button_for_uri(&ui_clone, Some(&url));
@@ -2067,6 +2068,26 @@ fn wire_nav_controls(
     }
 
     {
+        let omnibox_weak = ui.omnibox.downgrade();
+        let focus_ctrl = gtk4::EventControllerFocus::new();
+        focus_ctrl.connect_enter(move |_| {
+            let omnibox_weak = omnibox_weak.clone();
+            // Select all text on initial click-to-focus (like Safari/Chrome/Firefox)
+            // without overriding drag-selections or subsequent clicks inside the URL.
+            gtk4::glib::idle_add_local_once(move || {
+                if let Some(entry) = omnibox_weak.upgrade()
+                    && entry.has_focus()
+                    && entry.selection_bounds().is_none()
+                    && !entry.text().is_empty()
+                {
+                    entry.select_region(0, -1);
+                }
+            });
+        });
+        ui.omnibox.add_controller(focus_ctrl);
+    }
+
+    {
         let state = Rc::clone(state);
         let ui_clone = ui.clone();
         ui.omnibox.connect_activate(move |entry| {
@@ -2297,7 +2318,7 @@ fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, target: &
             }
             handles.is_crashed.set(false);
             handles.tab_page.set_title(&title);
-            ui.omnibox_ac.set_programmatic_text(target);
+            sync_omnibox_for_uri(ui, target);
             ui.bookmark_btn.sync_for_url(target);
             sync_shield_button_for_uri(ui, Some(target));
             *handles.session_state.borrow_mut() = None;
@@ -2826,7 +2847,7 @@ fn attach_tab_page(
 
         if select_tab {
             ui.tab_view.set_selected_page(&tab_page);
-            ui.omnibox_ac.set_programmatic_text(url);
+            sync_omnibox_for_uri(ui, url);
             ui.bookmark_btn.sync_for_url(url);
             sync_shield_button_for_uri(ui, Some(url));
             sync_nav_buttons(&webview, ui);
@@ -3288,7 +3309,7 @@ fn connect_webview_signals(
 
             if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
                 if !ui.omnibox.has_focus() {
-                    ui.omnibox_ac.set_programmatic_text(&uri);
+                    sync_omnibox_for_uri(&ui, &uri);
                 }
                 ui.bookmark_btn.sync_for_url(&uri);
                 sync_shield_button_for_uri(&ui, Some(&uri));
@@ -3360,6 +3381,20 @@ fn active_webview(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) -> Option<webk
     st.pages
         .get(tab_id)
         .and_then(|entry| entry.webview.borrow().clone())
+}
+
+fn omnibox_display_text_for_uri(uri: &str) -> &str {
+    let trimmed = uri.trim();
+    if trimmed == SPEED_DIAL_URL || trimmed.strip_suffix('/') == Some(SPEED_DIAL_URL) {
+        ""
+    } else {
+        trimmed
+    }
+}
+
+fn sync_omnibox_for_uri(ui: &UiRefs, uri: &str) {
+    ui.omnibox_ac
+        .set_programmatic_text(omnibox_display_text_for_uri(uri));
 }
 
 fn focus_omnibox(ui: &UiRefs) {
@@ -3751,5 +3786,15 @@ mod tests {
         assert!(!can_hibernate_tab_entry(true, false));
         assert!(!can_hibernate_tab_entry(false, true));
         assert!(!can_hibernate_tab_entry(true, true));
+    }
+
+    #[test]
+    fn omnibox_display_text_hides_speed_dial_uri() {
+        assert_eq!(omnibox_display_text_for_uri("cavatina://speeddial"), "");
+        assert_eq!(omnibox_display_text_for_uri("cavatina://speeddial/"), "");
+        assert_eq!(
+            omnibox_display_text_for_uri("https://github.com/titanmaru"),
+            "https://github.com/titanmaru"
+        );
     }
 }
