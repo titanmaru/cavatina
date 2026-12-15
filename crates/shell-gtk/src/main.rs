@@ -9,6 +9,7 @@ mod prefs_ui;
 mod quick_switcher;
 mod session_restore_page;
 mod side_panel;
+mod tab_crash;
 mod tls_error;
 mod webauthn;
 mod window;

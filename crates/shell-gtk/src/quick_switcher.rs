@@ -22,6 +22,8 @@ pub enum QuickAction {
     ToggleAdblock,
     RefreshFilters,
     HibernateBackgroundTabs,
+    PrintPage,
+    CopyCurrentUrl,
     OpenDevTools,
     ToggleTabOverview,
 }
@@ -52,7 +54,7 @@ struct CommandDef {
     action: QuickAction,
 }
 
-const COMMANDS: [CommandDef; 8] = [
+const COMMANDS: [CommandDef; 10] = [
     CommandDef {
         title: "New Window",
         subtitle: "Ctrl+N — Open a new browser window",
@@ -94,6 +96,18 @@ const COMMANDS: [CommandDef; 8] = [
         subtitle: "Ctrl+Shift+O — Visual tab grid",
         icon_name: "view-grid-symbolic",
         action: QuickAction::ToggleTabOverview,
+    },
+    CommandDef {
+        title: "Print Page",
+        subtitle: "Ctrl+P — Print or save page as PDF",
+        icon_name: "printer-symbolic",
+        action: QuickAction::PrintPage,
+    },
+    CommandDef {
+        title: "Copy Current URL",
+        subtitle: "Ctrl+Shift+C — Copy address bar link",
+        icon_name: "edit-copy-symbolic",
+        action: QuickAction::CopyCurrentUrl,
     },
     CommandDef {
         title: "Open Developer Tools",
@@ -587,12 +601,20 @@ mod tests {
     #[test]
     fn command_mode_lists_and_filters_builtin_commands() {
         let all = build_quick_items(">", &[], &[], &[], false, 20);
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 10);
         assert!(all.iter().all(|item| item.badge == "Command"));
         assert_eq!(all[0].action, QuickAction::NewWindow);
         assert_eq!(all[1].action, QuickAction::NewPrivateWindow);
         assert_eq!(all[2].action, QuickAction::ReopenLastSession);
-        assert_eq!(all[7].action, QuickAction::OpenDevTools);
+        assert_eq!(all[9].action, QuickAction::OpenDevTools);
+
+        let print_matches = build_quick_items("> print", &[], &[], &[], false, 10);
+        assert!(!print_matches.is_empty());
+        assert_eq!(print_matches[0].action, QuickAction::PrintPage);
+
+        let copy_matches = build_quick_items("> copy", &[], &[], &[], false, 10);
+        assert!(!copy_matches.is_empty());
+        assert_eq!(copy_matches[0].action, QuickAction::CopyCurrentUrl);
 
         let priv_matches = build_quick_items("  >priv ", &[], &[], &[], false, 10);
         assert!(!priv_matches.is_empty());
@@ -628,7 +650,7 @@ mod tests {
         );
 
         let all_private = build_quick_items(">", &[], &[], &[], true, 20);
-        assert_eq!(all_private.len(), 7);
+        assert_eq!(all_private.len(), 9);
         assert!(
             all_private
                 .iter()

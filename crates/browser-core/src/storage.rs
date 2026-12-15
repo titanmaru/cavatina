@@ -109,6 +109,10 @@ impl Storage {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS adblock_allowlist (
+                host TEXT PRIMARY KEY
+            );
             ",
         )?;
         Ok(())
@@ -456,6 +460,68 @@ impl Storage {
             last_session_json,
         })
     }
+
+    /// Lists all hosts paused from adblocking, ordered alphabetically.
+    pub fn list_adblock_allowlist(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host FROM adblock_allowlist ORDER BY host ASC")?;
+        let rows = stmt.query_map(params![], |row| row.get(0))?;
+        let hosts = rows.collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(hosts)
+    }
+
+    /// Returns `true` if `host` is currently paused from adblocking.
+    pub fn is_adblock_host_paused(&self, host: &str) -> Result<bool> {
+        let Some(norm) = normalize_adblock_host(host) else {
+            return Ok(false);
+        };
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT host FROM adblock_allowlist WHERE host = ?1",
+                params![norm],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Adds or removes `host` in the per-site adblock allowlist.
+    pub fn set_adblock_host_paused(&self, host: &str, paused: bool) -> Result<()> {
+        let Some(norm) = normalize_adblock_host(host) else {
+            return Ok(());
+        };
+        if paused {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO adblock_allowlist (host) VALUES (?1)",
+                params![norm],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM adblock_allowlist WHERE host = ?1",
+                params![norm],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Normalizes a hostname for per-site adblock allowlisting.
+///
+/// Rejects empty strings, overly long names (>253 bytes), and strings containing
+/// whitespace, control characters, or URL delimiters (`/`, `:`, `?`, `#`, `@`, `\`).
+pub fn normalize_adblock_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | ':' | '?' | '#' | '@' | '\\')
+    }) {
+        return None;
+    }
+    Some(trimmed)
 }
 
 struct TxGuard<'a> {
@@ -860,6 +926,40 @@ mod tests {
 
         storage.clear_last_session()?;
         assert!(storage.load_last_session()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn adblock_allowlist_normalizes_and_toggles_hosts() -> TestResult {
+        assert_eq!(
+            normalize_adblock_host("  Example.COM. "),
+            Some("example.com".to_owned())
+        );
+        assert_eq!(normalize_adblock_host(""), None);
+        assert_eq!(normalize_adblock_host("example.com/path"), None);
+        assert_eq!(normalize_adblock_host("example.com:8080"), None);
+        assert_eq!(normalize_adblock_host("bad\nhost"), None);
+        assert_eq!(normalize_adblock_host(&"a".repeat(254)), None);
+
+        let storage = Storage::open_in_memory()?;
+        assert!(storage.list_adblock_allowlist()?.is_empty());
+        assert!(!storage.is_adblock_host_paused("Example.COM")?);
+
+        storage.set_adblock_host_paused("Example.COM.", true)?;
+        storage.set_adblock_host_paused("example.com", true)?;
+        storage.set_adblock_host_paused("docs.rs", true)?;
+        assert!(storage.is_adblock_host_paused("example.com")?);
+        assert_eq!(
+            storage.list_adblock_allowlist()?,
+            vec!["docs.rs".to_owned(), "example.com".to_owned()]
+        );
+
+        storage.set_adblock_host_paused("EXAMPLE.COM", false)?;
+        assert!(!storage.is_adblock_host_paused("example.com")?);
+        assert_eq!(
+            storage.list_adblock_allowlist()?,
+            vec!["docs.rs".to_owned()]
+        );
         Ok(())
     }
 }

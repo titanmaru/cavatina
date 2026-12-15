@@ -1,9 +1,10 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use browser_core::{load_or_build_webkit_shards, refresh_filter_lists};
+use browser_core::{load_or_build_webkit_shards, normalize_adblock_host, refresh_filter_lists};
 use webkit6::prelude::*;
 
 const REFRESH_STAMP_FILE: &str = ".refreshed";
@@ -11,10 +12,17 @@ const REFRESH_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const PERIODIC_REFRESH_CHECK_SECS: u32 = 6 * 60 * 60;
 const MAX_ADBLOCK_SHARDS: usize = 32;
 
+struct AttachedManager {
+    ucm: gtk4::glib::WeakRef<webkit6::UserContentManager>,
+    host: Option<String>,
+    force_paused: bool,
+}
+
 struct AdblockState {
     enabled: bool,
+    paused_hosts: HashSet<String>,
     filters: Vec<webkit6::UserContentFilter>,
-    managers: Vec<gtk4::glib::WeakRef<webkit6::UserContentManager>>,
+    managers: Vec<AttachedManager>,
 }
 
 /// Manages WebKitGTK `UserContentFilterStore` shards and live adblock toggling across open tabs.
@@ -34,6 +42,7 @@ impl AdblockManager {
         webkit_store_dir: PathBuf,
         enabled: bool,
         list_urls: Vec<String>,
+        initial_paused_hosts: HashSet<String>,
     ) -> Self {
         if let Err(err) = std::fs::create_dir_all(&webkit_store_dir) {
             tracing::warn!(%err, path = %webkit_store_dir.display(), "failed to create WebKit filter store dir");
@@ -50,6 +59,7 @@ impl AdblockManager {
         let store = webkit6::UserContentFilterStore::new(&webkit_store_dir.to_string_lossy());
         let state = Rc::new(RefCell::new(AdblockState {
             enabled,
+            paused_hosts: initial_paused_hosts,
             filters: Vec::new(),
             managers: Vec::new(),
         }));
@@ -123,9 +133,12 @@ impl AdblockManager {
     /// Registers a tab's `UserContentManager` (via `WeakRef`) and applies active filters immediately if enabled.
     pub fn attach(&self, ucm: &webkit6::UserContentManager) {
         let mut st = self.state.borrow_mut();
-        st.managers.retain(|w| w.upgrade().is_some());
-        let weak = ucm.downgrade();
-        st.managers.push(weak);
+        st.managers.retain(|entry| entry.ucm.upgrade().is_some());
+        st.managers.push(AttachedManager {
+            ucm: ucm.downgrade(),
+            host: None,
+            force_paused: false,
+        });
         if st.enabled {
             for filter in &st.filters {
                 ucm.add_filter(filter);
@@ -133,21 +146,89 @@ impl AdblockManager {
         }
     }
 
-    /// Returns whether adblocking is currently enabled.
+    /// Updates the tracked host and ephemeral pause flag for `ucm`, adding or removing
+    /// compiled content filters immediately without recompiling shards.
+    pub fn sync_ucm_for_uri(
+        &self,
+        ucm: &webkit6::UserContentManager,
+        uri: Option<&str>,
+        force_paused: bool,
+    ) {
+        let host = uri.and_then(extract_adblock_host);
+        let (should_apply, filters) = {
+            let mut st = self.state.borrow_mut();
+            st.managers.retain(|entry| entry.ucm.upgrade().is_some());
+            if let Some(entry) = st
+                .managers
+                .iter_mut()
+                .find(|entry| entry.ucm.upgrade().as_ref() == Some(ucm))
+            {
+                entry.host = host.clone();
+                entry.force_paused = force_paused;
+            } else {
+                st.managers.push(AttachedManager {
+                    ucm: ucm.downgrade(),
+                    host: host.clone(),
+                    force_paused,
+                });
+            }
+            let host_paused = host.as_deref().is_some_and(|h| st.paused_hosts.contains(h));
+            let active = st.enabled && !force_paused && !host_paused;
+            (active, st.filters.clone())
+        };
+
+        ucm.remove_all_filters();
+        if should_apply {
+            for filter in &filters {
+                ucm.add_filter(filter);
+            }
+        }
+    }
+
+    /// Returns whether adblocking is globally enabled.
     pub fn is_enabled(&self) -> bool {
         self.state.borrow().enabled
     }
 
+    /// Returns whether adblocking is paused for `host` in the persistent allowlist.
+    pub fn is_host_paused(&self, host: &str) -> bool {
+        let Some(norm) = normalize_adblock_host(host) else {
+            return false;
+        };
+        self.state.borrow().paused_hosts.contains(&norm)
+    }
+
+    /// Updates per-host pause state and immediately refreshes filters on all live tabs.
+    pub fn set_host_paused(&self, host: &str, paused: bool) {
+        let Some(norm) = normalize_adblock_host(host) else {
+            return;
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            if paused {
+                st.paused_hosts.insert(norm);
+            } else {
+                st.paused_hosts.remove(&norm);
+            }
+        }
+        self.apply_filters_to_all();
+    }
+
+    /// Sets global adblock enabled state and immediately refreshes filters across all live tabs.
+    pub fn set_enabled(&self, enabled: bool) -> bool {
+        {
+            let mut st = self.state.borrow_mut();
+            st.enabled = enabled;
+        }
+        self.apply_filters_to_all();
+        tracing::info!(enabled, "updated global adblock content filters");
+        enabled
+    }
+
     /// Toggles adblocking on/off and immediately applies or removes filters across all live tabs.
     pub fn toggle(&self) -> bool {
-        let new_state = {
-            let mut st = self.state.borrow_mut();
-            st.enabled = !st.enabled;
-            st.enabled
-        };
-        self.apply_filters_to_all();
-        tracing::info!(enabled = new_state, "toggled adblock content filters");
-        new_state
+        let next = !self.is_enabled();
+        self.set_enabled(next)
     }
 
     /// Fetches configured HTTPS filter lists in a background thread and hot-swaps compiled shards into live tabs.
@@ -250,22 +331,43 @@ impl AdblockManager {
 
     fn apply_filters_to_all(&self) {
         let mut st = self.state.borrow_mut();
-        st.managers.retain(|w| w.upgrade().is_some());
+        st.managers.retain(|entry| entry.ucm.upgrade().is_some());
         let enabled = st.enabled;
         let filters: Vec<webkit6::UserContentFilter> = st.filters.clone();
-        let live_managers: Vec<webkit6::UserContentManager> =
-            st.managers.iter().filter_map(|w| w.upgrade()).collect();
+        let targets: Vec<(webkit6::UserContentManager, bool)> = st
+            .managers
+            .iter()
+            .filter_map(|entry| {
+                let ucm = entry.ucm.upgrade()?;
+                let host_paused = entry
+                    .host
+                    .as_deref()
+                    .is_some_and(|h| st.paused_hosts.contains(h));
+                let active = enabled && !entry.force_paused && !host_paused;
+                Some((ucm, active))
+            })
+            .collect();
         drop(st);
 
-        for ucm in live_managers {
+        for (ucm, active) in targets {
             ucm.remove_all_filters();
-            if enabled {
+            if active {
                 for filter in &filters {
                     ucm.add_filter(filter);
                 }
             }
         }
     }
+}
+
+/// Extracts a normalized lowercase hostname for per-site adblocking (`http`/`https` only).
+pub fn extract_adblock_host(uri: &str) -> Option<String> {
+    let parsed = url::Url::parse(uri).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    normalize_adblock_host(host)
 }
 
 pub fn shard_identifier(index: usize) -> String {
@@ -330,5 +432,21 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn extract_adblock_host_allows_only_http_and_https_hosts() {
+        assert_eq!(
+            extract_adblock_host("https://Example.COM/path?q=1"),
+            Some("example.com".to_owned())
+        );
+        assert_eq!(
+            extract_adblock_host("http://sub.site.org:8080/page"),
+            Some("sub.site.org".to_owned())
+        );
+        assert_eq!(extract_adblock_host("cavatina://speeddial"), None);
+        assert_eq!(extract_adblock_host("about:blank"), None);
+        assert_eq!(extract_adblock_host("file:///etc/passwd"), None);
+        assert_eq!(extract_adblock_host("https://"), None);
     }
 }

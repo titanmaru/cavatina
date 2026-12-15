@@ -20,5 +20,7 @@ pub use session::{
     SessionTab, WindowSession, deserialize_multi_window_session, deserialize_session,
     is_restorable_session_url, serialize_multi_window_session, serialize_session,
 };
-pub use storage::{Bookmark, HistoryEntry, SitePrefs, StartupSessionState, Storage};
+pub use storage::{
+    Bookmark, HistoryEntry, SitePrefs, StartupSessionState, Storage, normalize_adblock_host,
+};
 pub use workspace::{Tab, TabId, Workspace, WorkspaceId, WorkspaceManager};

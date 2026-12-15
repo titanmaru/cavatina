@@ -18,17 +18,17 @@ Cavatina separates browser core logic, passkey authentication, and platform UI a
 ## Features (v0.1 — M0 through M4 Complete)
 
 ### Native Chrome & Ergonomics
-- **Restrained `libadwaita` UI** — `AdwTabBar` with drag-to-reorder, loading spinners, right-click tab context menu (Pin, Mute, Duplicate, Close Other Tabs), Safari-style `AdwTabOverview` grid, centered pill omnibox with embedded bookmark star, progressive-disclosure Downloads button, and GNOME light/dark + accent sync
+- **Restrained `libadwaita` UI** — `AdwTabBar` with drag-to-reorder, loading spinners, live audio speaker click-to-mute indicators, right-click tab context menu (Pin, Mute, Duplicate, Close Other Tabs), Safari-style `AdwTabOverview` grid, centered pill omnibox with embedded bookmark star, progressive-disclosure Downloads button, and GNOME light/dark + accent sync
 - **Address Bar Autocomplete & History Management** — Non-intrusive omnibox dropdown of previously visited URLs & bookmarks (`↑`/`↓`/`Enter`/`Esc`) with inline per-item `×` deletion, `Manage History`, and `Clear History` (completely disabled in Private windows)
 - **Instant Local Speed Dial** (`cavatina://speeddial`) backed by SQLite with 1-click bookmarking & Speed Dial pinning (`Ctrl+D`)
-- **`Ctrl+K` Quick Switcher** — Instant in-memory fuzzy search across Open Tabs, Bookmarks, History, and `>` commands (`>new`, `>priv`, `>reopen`, `>hiber`, `>adblock`, `>refresh`, `>overview`, `>dev`)
+- **`Ctrl+K` Quick Switcher** — Instant in-memory fuzzy search across Open Tabs, Bookmarks, History, and `>` commands (`>new`, `>priv`, `>reopen`, `>print`, `>copy`, `>hiber`, `>adblock`, `>refresh`, `>overview`, `>dev`)
 - **Classic-Opera `F4` Side Panel** — Hidden-by-default collapsible drawer (`AdwOverlaySplitView`) for Bookmarks & History with live filter search, per-item deletion, and bulk Clear All History
 - **Classic-Opera Keyword Bangs** (`g`, `gh`, `rs`, `crates`, `mdn`, `ddg`) customizable via TOML
-- **Everyday Polish** — Two-finger trackpad Back/Forward swipe gestures, bottom-left hover URL preview pill, `target="_blank"` & middle-click new tabs, Find-in-Page (`Ctrl+F`), per-site zoom (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), compact Downloads popover (size, speed, ETA, auto-close blank download tabs, Open Folder), and a 1-page `Ctrl+,` Preferences dialog (Search Engine, Session Restore, Auto-Hibernate, Appearance, Clear History & Last Session, Clear Cookies & Cache)
+- **Everyday Polish** — Two-finger trackpad Back/Forward swipe gestures, bottom-left hover URL preview pill, `target="_blank"` & middle-click new tabs, right-click *Open Link in New Private Window*, Find-in-Page (`Ctrl+F`), Print / Save to PDF (`Ctrl+P`), Copy Current URL (`Ctrl+Shift+C`), per-site zoom (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), native crashed-tab recovery view, compact Downloads popover (size, speed, ETA, auto-close blank download tabs, Open Folder), and a 1-page `Ctrl+,` Preferences dialog (Search Engine, Session Restore, Auto-Hibernate, Appearance, Clear History & Last Session, Clear Cookies & Cache)
 
 ### Passkeys, Privacy & Performance
-- **Native iPhone / Mobile Passkeys (`caBLEv2`)** — Built-in WebAuthn QR modal + BlueZ BLE proximity + Face ID confirmation, including discoverable passkeys (`userHandle` CTAP2 `0x04`) tested live on `webauthn.io` and `github.com`
-- **Built-in Ad & Tracker Blocker** — `adblock-rust` compiles EasyList/EasyPrivacy into WebKit's native binary `WebKitUserContentFilterStore` (`<2ms` warm mmap load, automatic 24h background refresh, live header Shield toggle) + WebKit Intelligent Tracking Prevention (ITP)
+- **Native iPhone / Mobile Passkeys (`caBLEv2`)** — Built-in WebAuthn QR modal + BlueZ BLE proximity + Face ID confirmation, including discoverable passkeys (`userHandle` CTAP2 `0x04`) verified live on `webauthn.io`, `github.com`, and `dash.cloudflare.com`
+- **Built-in Ad & Tracker Blocker** — `adblock-rust` compiles EasyList/EasyPrivacy into WebKit's native binary `WebKitUserContentFilterStore` (`<2ms` warm mmap load, automatic 24h background refresh, live header Shield popover with global toggle & per-site allowlist) + WebKit Intelligent Tracking Prevention (ITP)
 - **Private / Incognito Windows (`Ctrl+Shift+N`)** — Isolated `WebKitNetworkSession::new_ephemeral()` with ITP enabled, isolated downloads, zero history recording, zero omnibox autocomplete queries, and zero session persistence
 - **Multi-Window Sessions, Crash Recovery Page & Tab Hibernation** — Multi-window (`Ctrl+N`) session persistence, native GTK4/`libadwaita` **Session Recovery** main page on unexpected quit (replacing Speed Dial so you choose *Restore Previous Session* or *Start New Session*), Safari-style **`≡ → Reopen Last Session`** on demand, and an automatic 30-second idle sweep that drops inactive background `WebView`s (skipping active, pinned, and audible tabs) while snapshotting in-RAM `WebViewSessionState` so auto-wake restores Back/Forward history and scroll position
 - **Fail-Closed Per-Origin Permissions & TLS Interstitial** — Quiet slide-down Allow/Deny banner for Mic, Camera, Screen Share, Notifications, Clipboard, Location, and Pointer Lock (HTTPS/`localhost` only), plus a strict CSP matte TLS certificate error page
@@ -116,9 +116,13 @@ cp config.example.toml ~/.config/cavatina/config.toml
 | `Ctrl+T` | New tab (Speed Dial) |
 | `Ctrl+W` | Close current tab |
 | `Ctrl+Shift+T` | Reopen last closed tab |
+| `Ctrl+1`–`Ctrl+8` / `Ctrl+9` | Switch to tab 1–8 / last tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab (`Ctrl+PageDown` / `Ctrl+PageUp` also work) |
 | `Ctrl+N` | New browser window |
 | `Ctrl+Shift+N` | New Private (ephemeral) window |
 | `Ctrl+Shift+O` | Toggle Tab Overview grid |
+| `Ctrl+P` | Print / Save page as PDF |
+| `Ctrl+Shift+C` | Copy current page URL |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / Zoom out / Reset zoom (saved per site) |
 | `Ctrl+R` / `F5` | Reload page |
 | `Alt+Left` / `Alt+Right` | Back / Forward (also two-finger trackpad swipe) |
