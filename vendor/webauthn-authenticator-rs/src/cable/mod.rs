@@ -392,6 +392,16 @@ pub async fn connect_cable_authenticator<'a, U: UiCallback + 'a>(
     connect_cable_authenticator_impl(request_type, ui_callback, None).await
 }
 
+/// Connects to an authenticator over caBLEv2 and returns the raw [`Tunnel`]
+/// transport before constructing a [`CtapAuthenticator`].
+#[inline]
+pub async fn connect_cable_tunnel<U: UiCallback>(
+    request_type: CableRequestType,
+    ui_callback: &U,
+) -> Result<Tunnel, WebauthnCError> {
+    connect_cable_tunnel_impl(request_type, ui_callback, None).await
+}
+
 #[cfg(any(doc, feature = "cable-override-tunnel"))]
 /// Connect to an authenticator using caBLE, overriding the WebSocket tunnel
 /// protocol and domain.
@@ -425,6 +435,19 @@ async fn connect_cable_authenticator_impl<'a, U: UiCallback + 'a>(
     ui_callback: &'a U,
     connect_uri: Option<Builder>,
 ) -> Result<CtapAuthenticator<'a, Tunnel, U>, WebauthnCError> {
+    let tun = connect_cable_tunnel_impl(request_type, ui_callback, connect_uri).await?;
+    tun.get_authenticator(ui_callback).ok_or_else(|| {
+        error!("no supported protocol versions!");
+        WebauthnCError::NotSupported
+    })
+}
+
+#[doc(hidden)]
+async fn connect_cable_tunnel_impl<U: UiCallback>(
+    request_type: CableRequestType,
+    ui_callback: &U,
+    connect_uri: Option<Builder>,
+) -> Result<Tunnel, WebauthnCError> {
     // TODO: it may be better to return a caBLE-specific authenticator object,
     // rather than CtapAuthenticator, because the device will close the
     // Websocket connection as soon as we've sent a single command.
@@ -459,13 +482,7 @@ async fn connect_cable_authenticator_impl<'a, U: UiCallback + 'a>(
         WebauthnCError::NotSupported
     })?;
 
-    let tun =
-        Tunnel::connect_initiator(&connect_uri, psk, disco.local_identity, ui_callback).await?;
-
-    tun.get_authenticator(ui_callback).ok_or_else(|| {
-        error!("no supported protocol versions!");
-        WebauthnCError::NotSupported
-    })
+    Tunnel::connect_initiator(&connect_uri, psk, disco.local_identity, ui_callback).await
 }
 
 /// Options for [sharing an authenticator over caBLE][0].

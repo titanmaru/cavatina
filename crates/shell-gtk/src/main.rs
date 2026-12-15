@@ -353,4 +353,120 @@ mod tests {
             LaunchRequest::NormalActivate
         );
     }
+
+    #[test]
+    fn final_tracing_diagnostic_output_never_leaks_synthetic_sensitive_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        use browser_core::{
+            redact_error_for_log, redact_host_for_log, redact_uri_for_log, refresh_filter_lists,
+        };
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        struct GuardWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for GuardWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.extend_from_slice(buf);
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = GuardWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                GuardWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+
+        let dummy_dir = std::env::temp_dir().join("cavatina-diag-test-unused");
+        let filter_err = refresh_filter_lists(
+            &dummy_dir,
+            &["http://alice:s3cr3t_filter@lists.example.com/priv.txt?token=flt_999#frag".into()],
+        )
+        .err()
+        .ok_or("expected non-https filter URL error")?;
+
+        tracing::subscriber::with_default(subscriber, || {
+            let private_uri = redact_uri_for_log(
+                "https://privuser:privpass@secret-bank.example/account?acct=999888#bal",
+                true,
+            );
+            let private_host = redact_host_for_log("secret-bank.example", true);
+            let private_err = redact_error_for_log(
+                r#"Websocket(BadUri("wss://u:p@secret-bank.example/ws?tok=priv_tok")) FIDO:/112233445566"#,
+                true,
+            );
+            tracing::warn!(
+                uri = %private_uri,
+                rp_id = %private_host,
+                err = %private_err,
+                "private diagnostic event"
+            );
+
+            let normal_uri = redact_uri_for_log(
+                "https://normuser:normpass@public.example:8443/secret/path?code=oauth_777#sec",
+                false,
+            );
+            let safe_filter_err = redact_error_for_log(&filter_err.to_string(), false);
+            tracing::warn!(
+                uri = %normal_uri,
+                err = %safe_filter_err,
+                "normal diagnostic event"
+            );
+        });
+
+        let rendered = {
+            let guard = buf
+                .0
+                .lock()
+                .map_err(|_| "captured tracing buffer lock poisoned")?;
+            String::from_utf8(guard.clone())?
+        };
+
+        for forbidden in [
+            "privuser",
+            "privpass",
+            "secret-bank.example",
+            "999888",
+            "priv_tok",
+            "112233445566",
+            "normuser",
+            "normpass",
+            "secret/path",
+            "oauth_777",
+            "alice",
+            "s3cr3t_filter",
+            "priv.txt",
+            "flt_999",
+            "#frag",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "final rendered diagnostic output leaked '{forbidden}':\n{rendered}"
+            );
+        }
+
+        assert!(rendered.contains("[private]"));
+        assert!(rendered.contains("https://public.example:8443"));
+        assert!(rendered.contains("http://lists.example.com"));
+        Ok(())
+    }
 }

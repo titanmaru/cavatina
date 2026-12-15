@@ -18,8 +18,8 @@ use adw::prelude::*;
 use browser_core::config::SPEED_DIAL_URL;
 use browser_core::{
     Config, MultiWindowSessionSnapshot, OmniboxInput, StartupSessionState, Storage, TabId,
-    WindowSession, WorkspaceManager, deserialize_multi_window_session, redact_host_for_log,
-    redact_uri_for_log, serialize_multi_window_session,
+    WindowSession, WorkspaceManager, deserialize_multi_window_session, redact_error_for_log,
+    redact_host_for_log, redact_uri_for_log, serialize_multi_window_session,
 };
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -76,6 +76,8 @@ struct NormalWindowRecord {
     opener: WindowUrlOpener,
 }
 
+type RecoveryDismissHook = Rc<dyn Fn()>;
+
 /// Coordinates multi-window session snapshots, crash recovery state, and shared
 /// adblock filters across all browser windows in this process.
 pub struct SessionCoordinator {
@@ -84,6 +86,8 @@ pub struct SessionCoordinator {
     startup_state: RefCell<Option<StartupSessionState>>,
     normal_windows: RefCell<Vec<NormalWindowRecord>>,
     next_window_id: Cell<u64>,
+    recovery_dismiss_hooks: RefCell<Vec<(u64, RecoveryDismissHook)>>,
+    next_recovery_hook_id: Cell<u64>,
     recovery_pending: Cell<bool>,
     session_persistence_paused_after_clear: Cell<bool>,
     shutting_down: Cell<bool>,
@@ -98,6 +102,8 @@ impl SessionCoordinator {
             startup_state: RefCell::new(None),
             normal_windows: RefCell::new(Vec::new()),
             next_window_id: Cell::new(1),
+            recovery_dismiss_hooks: RefCell::new(Vec::new()),
+            next_recovery_hook_id: Cell::new(1),
             recovery_pending: Cell::new(false),
             session_persistence_paused_after_clear: Cell::new(false),
             shutting_down: Cell::new(false),
@@ -130,9 +136,23 @@ impl SessionCoordinator {
         self.recovery_pending.set(false);
     }
 
+    fn register_recovery_dismiss_hook(&self, hook: RecoveryDismissHook) -> u64 {
+        let id = self.next_recovery_hook_id.get();
+        self.next_recovery_hook_id.set(id.saturating_add(1));
+        self.recovery_dismiss_hooks.borrow_mut().push((id, hook));
+        id
+    }
+
+    fn unregister_recovery_dismiss_hook(&self, hook_id: u64) {
+        self.recovery_dismiss_hooks
+            .borrow_mut()
+            .retain(|(id, _)| *id != hook_id);
+    }
+
     /// Atomically clears browsing history, `last_session`, and the live `sessions` row.
     ///
-    /// Preserves currently open tabs in memory, clears any pending crash recovery state,
+    /// Preserves currently open ordinary tabs in memory, replaces any visible crash
+    /// recovery preview placeholders with a fresh page, clears pending recovery state,
     /// and pauses session re-persistence until the user performs a new normal-window
     /// navigation or opens a new normal tab/window (so closing or crashing immediately
     /// after clearing cannot resurrect cleared URLs).
@@ -140,6 +160,15 @@ impl SessionCoordinator {
         let deleted = self.storage.clear_history_and_sessions()?;
         self.recovery_pending.set(false);
         self.session_persistence_paused_after_clear.set(true);
+        let hooks: Vec<RecoveryDismissHook> = self
+            .recovery_dismiss_hooks
+            .borrow_mut()
+            .drain(..)
+            .map(|(_, hook)| hook)
+            .collect();
+        for hook in hooks {
+            hook();
+        }
         Ok(deleted)
     }
 
@@ -420,6 +449,7 @@ struct TabEntry {
     session_state: Rc<RefCell<Option<webkit6::WebViewSessionState>>>,
     trusted_uri: Rc<RefCell<Option<String>>>,
     is_recovery: Rc<Cell<bool>>,
+    recovery_hook_id: Rc<Cell<Option<u64>>>,
     is_crashed: Rc<Cell<bool>>,
 }
 
@@ -1046,6 +1076,20 @@ fn should_persist_session(is_private: bool) -> bool {
     !is_private
 }
 
+fn should_resume_session_persistence_after_navigation(
+    is_private: bool,
+    prev_uri: Option<&str>,
+    next_uri: &str,
+) -> bool {
+    if is_private {
+        return false;
+    }
+    if next_uri == SPEED_DIAL_URL || next_uri.strip_suffix('/') == Some(SPEED_DIAL_URL) {
+        return false;
+    }
+    prev_uri != Some(next_uri)
+}
+
 fn extract_zoom_origin(uri: &str) -> Option<String> {
     let parsed = url::Url::parse(uri).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -1080,7 +1124,8 @@ fn adjust_active_zoom(
         && let Err(err) = ui.storage.set_site_zoom(&origin, target)
     {
         let safe_origin = redact_uri_for_log(&origin, false);
-        tracing::warn!(%err, origin = %safe_origin, "failed to save per-site zoom");
+        let safe_err = redact_error_for_log(&err.to_string(), false);
+        tracing::warn!(err = %safe_err, origin = %safe_origin, "failed to save per-site zoom");
     }
 }
 
@@ -1105,7 +1150,8 @@ fn apply_saved_site_zoom(view: &webkit6::WebView, storage: &Storage, uri: &str) 
         }
         Err(err) => {
             let safe_origin = redact_uri_for_log(&origin, false);
-            tracing::warn!(%err, origin = %safe_origin, "failed to load per-site zoom");
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(err = %safe_err, origin = %safe_origin, "failed to load per-site zoom");
         }
     }
 }
@@ -1188,6 +1234,47 @@ fn restore_window_session(
     true
 }
 
+fn replace_recovery_tab_with_fresh_page(
+    tab_id: TabId,
+    entry: &TabEntry,
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+    target: &str,
+    persist_after: bool,
+) {
+    if !entry.is_recovery.replace(false) {
+        return;
+    }
+    if let Some(hook_id) = entry.recovery_hook_id.take() {
+        ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
+    }
+    let tab_still_open = state.borrow().pages.contains_key(&tab_id);
+    if !tab_still_open {
+        return;
+    }
+
+    let title = display_title_for_uri(target, "");
+    {
+        let mut st = state.borrow_mut();
+        let _ =
+            st.workspace_manager
+                .update_tab(tab_id, Some(target.to_owned()), Some(title.clone()));
+    }
+    entry.tab_page.set_title(&title);
+
+    let webview = wake_tab_if_needed(tab_id, entry, target, state, ui);
+    if ui.tab_view.selected_page().as_ref() == Some(&entry.tab_page) {
+        sync_omnibox_for_uri(ui, target);
+        ui.bookmark_btn.sync_for_url(target);
+        sync_shield_button_for_uri(ui, Some(target));
+        webview.grab_focus();
+    }
+
+    if persist_after {
+        persist_session_if_normal(state, ui);
+    }
+}
+
 fn attach_recovery_page(
     state: &Rc<RefCell<BrowserState>>,
     ui: &UiRefs,
@@ -1205,6 +1292,7 @@ fn attach_recovery_page(
 
     let trusted_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let is_recovery = Rc::new(Cell::new(true));
+    let recovery_hook_id = Rc::new(Cell::new(None));
     let webview_slot: Rc<RefCell<Option<webkit6::WebView>>> = Rc::new(RefCell::new(None));
     let tab_page = ui.tab_view.append(&container);
     tab_page.set_title("Restore Session");
@@ -1216,6 +1304,7 @@ fn attach_recovery_page(
         session_state: Rc::new(RefCell::new(None)),
         trusted_uri: Rc::clone(&trusted_uri),
         is_recovery: Rc::clone(&is_recovery),
+        recovery_hook_id: Rc::clone(&recovery_hook_id),
         is_crashed: Rc::new(Cell::new(false)),
     };
 
@@ -1224,6 +1313,24 @@ fn attach_recovery_page(
         st.pages.insert(tab_id, entry.clone());
         st.page_to_tab.insert(tab_page.clone(), tab_id);
     }
+
+    let dismiss_hook_id = {
+        let state = Rc::clone(state);
+        let ui_for_hook = ui.clone();
+        let entry = entry.clone();
+        ui.session_coord
+            .register_recovery_dismiss_hook(Rc::new(move || {
+                replace_recovery_tab_with_fresh_page(
+                    tab_id,
+                    &entry,
+                    &state,
+                    &ui_for_hook,
+                    SPEED_DIAL_URL,
+                    false,
+                );
+            }))
+    };
+    recovery_hook_id.set(Some(dismiss_hook_id));
 
     let on_restore = {
         let state = Rc::clone(state);
@@ -1239,23 +1346,8 @@ fn attach_recovery_page(
         let entry = entry.clone();
         Rc::new(move || {
             ui.session_coord.clear_recovery_pending();
-            entry.is_recovery.set(false);
             let target = initial_start_url(&ui);
-            let title = display_title_for_uri(&target, "");
-            {
-                let mut st = state.borrow_mut();
-                let _ = st.workspace_manager.update_tab(
-                    tab_id,
-                    Some(target.clone()),
-                    Some(title.clone()),
-                );
-            }
-            entry.tab_page.set_title(&title);
-            sync_omnibox_for_uri(&ui, &target);
-            ui.bookmark_btn.sync_for_url(&target);
-            let webview = wake_tab_if_needed(tab_id, &entry, &target, &state, &ui);
-            webview.grab_focus();
-            persist_session_if_normal(&state, &ui);
+            replace_recovery_tab_with_fresh_page(tab_id, &entry, &state, &ui, &target, true);
         })
     };
 
@@ -1356,6 +1448,9 @@ fn reopen_last_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
             };
             if let Some(entry) = removed_entry {
                 entry.is_recovery.set(false);
+                if let Some(hook_id) = entry.recovery_hook_id.take() {
+                    ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
+                }
                 let _old_view = entry.webview.borrow_mut().take();
                 *entry.session_state.borrow_mut() = None;
                 clear_box_children(&entry.container);
@@ -1627,6 +1722,11 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
                 if let Some(entry) = entry {
                     if entry.is_recovery.replace(false) {
                         ui_clone.session_coord.clear_recovery_pending();
+                    }
+                    if let Some(hook_id) = entry.recovery_hook_id.take() {
+                        ui_clone
+                            .session_coord
+                            .unregister_recovery_dismiss_hook(hook_id);
                     }
                     let _old_view = entry.webview.borrow_mut().take();
                     *entry.session_state.borrow_mut() = None;
@@ -2056,8 +2156,9 @@ fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
                 } else {
                     if let Err(err) = ui.storage.set_adblock_host_paused(&host_owned, paused) {
                         let safe_host = redact_host_for_log(&host_owned, false);
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
                         tracing::warn!(
-                            %err,
+                            err = %safe_err,
                             host = %safe_host,
                             "failed to persist per-site adblock setting"
                         );
@@ -2376,6 +2477,9 @@ fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, target: &
             }
             if handles.is_recovery.replace(false) {
                 ui.session_coord.clear_recovery_pending();
+            }
+            if let Some(hook_id) = handles.recovery_hook_id.take() {
+                ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
             }
             handles.is_crashed.set(false);
             handles.tab_page.set_title(&title);
@@ -2901,6 +3005,7 @@ fn attach_tab_page(
         session_state: Rc::new(RefCell::new(None)),
         trusted_uri: Rc::clone(&trusted_uri),
         is_recovery: Rc::new(Cell::new(false)),
+        recovery_hook_id: Rc::new(Cell::new(None)),
         is_crashed: Rc::new(Cell::new(false)),
     };
 
@@ -3385,7 +3490,7 @@ fn connect_webview_signals(
 
             tab_page.set_title(&title);
 
-            let uri_changed = {
+            let prev_uri = {
                 let mut st = state.borrow_mut();
                 let prev_uri = st
                     .workspace_manager
@@ -3397,10 +3502,14 @@ fn connect_webview_signals(
                 let _ =
                     st.workspace_manager
                         .update_tab(tab_id, Some(uri.clone()), Some(title.clone()));
-                prev_uri.as_deref() != Some(uri.as_str())
+                prev_uri
             };
 
-            if !ui.is_private && uri_changed {
+            if should_resume_session_persistence_after_navigation(
+                ui.is_private,
+                prev_uri.as_deref(),
+                &uri,
+            ) {
                 ui.session_coord.resume_session_persistence();
             }
 
@@ -3417,7 +3526,8 @@ fn connect_webview_signals(
                 && let Err(err) = ui.storage.record_visit(&uri, &title, now_unix_secs_i64())
             {
                 let safe_uri = redact_uri_for_log(&uri, false);
-                tracing::warn!(%err, uri = %safe_uri, "failed to record visit");
+                let safe_err = redact_error_for_log(&err.to_string(), false);
+                tracing::warn!(err = %safe_err, uri = %safe_uri, "failed to record visit");
             }
 
             persist_session_if_normal(&state, &ui);
@@ -3964,5 +4074,119 @@ mod tests {
         coord.resume_session_persistence();
         assert!(coord.can_persist_sessions());
         Ok(())
+    }
+
+    #[test]
+    fn clear_browsing_history_dismisses_recovery_placeholders_and_preserves_ordinary_tabs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Rc::new(Storage::open_in_memory()?);
+        let prior_snap = serde_json::json!({
+            "version": 2,
+            "windows": [{
+                "tabs": [
+                    { "url": "https://cleared-secret.example/page", "title": "Secret", "pinned": false }
+                ],
+                "active_index": 0,
+                "width": 1280,
+                "height": 820
+            }],
+            "active_window_index": 0
+        })
+        .to_string();
+        storage.record_visit("https://cleared-secret.example/page", "Secret", 100)?;
+        storage.save_session(&prior_snap, 100)?;
+        storage.set_clean_exit(false)?;
+
+        let coord = SessionCoordinator::new(Rc::clone(&storage));
+        coord.initialize_on_startup();
+        coord.set_recovery_pending(true);
+
+        // Simulate a workspace containing one visible recovery placeholder tab AND one ordinary open tab.
+        let ws_mgr = Rc::new(RefCell::new(WorkspaceManager::new()));
+        let recovery_tab_id = ws_mgr
+            .borrow_mut()
+            .open_tab(SPEED_DIAL_URL, "Restore Session", 101);
+        let ordinary_tab_id = ws_mgr
+            .borrow_mut()
+            .open_tab("https://docs.rs", "Docs.rs", 102);
+
+        let replaced_count = Rc::new(Cell::new(0usize));
+        let dismissed_hook_id = {
+            let ws_mgr = Rc::clone(&ws_mgr);
+            let replaced_count = Rc::clone(&replaced_count);
+            coord.register_recovery_dismiss_hook(Rc::new(move || {
+                replaced_count.set(replaced_count.get() + 1);
+                let _ = ws_mgr.borrow_mut().update_tab(
+                    recovery_tab_id,
+                    Some(SPEED_DIAL_URL.to_owned()),
+                    Some("Speed Dial".to_owned()),
+                );
+            }))
+        };
+
+        // Also register and then unregister a hook for a previously closed recovery tab.
+        let closed_tab_fired = Rc::new(Cell::new(false));
+        let closed_hook_id = {
+            let closed_tab_fired = Rc::clone(&closed_tab_fired);
+            coord.register_recovery_dismiss_hook(Rc::new(move || {
+                closed_tab_fired.set(true);
+            }))
+        };
+        assert_ne!(dismissed_hook_id, closed_hook_id);
+        coord.unregister_recovery_dismiss_hook(closed_hook_id);
+
+        // Clearing while recovery is pending dismisses the active recovery preview,
+        // does not fire the closed tab hook, and preserves the ordinary tab untouched.
+        let deleted = coord.clear_browsing_history()?;
+        assert_eq!(deleted, 1);
+        assert_eq!(replaced_count.get(), 1);
+        assert!(!closed_tab_fired.get());
+        assert!(!coord.recovery_pending.get());
+        assert!(!coord.can_persist_sessions());
+        assert!(coord.load_restorable_last_session().is_none());
+
+        let ws = ws_mgr.borrow();
+        let tabs = &ws.active_workspace().tabs;
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].id, recovery_tab_id);
+        assert_eq!(tabs[0].title, "Speed Dial");
+        assert_eq!(tabs[0].url, SPEED_DIAL_URL);
+        assert_eq!(tabs[1].id, ordinary_tab_id);
+        assert_eq!(tabs[1].url, "https://docs.rs");
+        assert_eq!(tabs[1].title, "Docs.rs");
+
+        // Second clear does not re-fire drained hooks.
+        let _ = coord.clear_browsing_history()?;
+        assert_eq!(replaced_count.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn speed_dial_normalization_does_not_resume_paused_session_persistence() {
+        assert!(!should_resume_session_persistence_after_navigation(
+            false,
+            Some(SPEED_DIAL_URL),
+            "cavatina://speeddial/",
+        ));
+        assert!(!should_resume_session_persistence_after_navigation(
+            false,
+            Some("https://example.com"),
+            SPEED_DIAL_URL,
+        ));
+        assert!(!should_resume_session_persistence_after_navigation(
+            true,
+            Some(SPEED_DIAL_URL),
+            "https://example.com",
+        ));
+        assert!(!should_resume_session_persistence_after_navigation(
+            false,
+            Some("https://example.com"),
+            "https://example.com",
+        ));
+        assert!(should_resume_session_persistence_after_navigation(
+            false,
+            Some(SPEED_DIAL_URL),
+            "https://example.com",
+        ));
     }
 }

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use browser_core::{load_or_build_webkit_shards, normalize_adblock_host, refresh_filter_lists};
+use browser_core::{
+    load_or_build_webkit_shards, normalize_adblock_host, redact_error_for_log, refresh_filter_lists,
+};
 use webkit6::prelude::*;
 
 const REFRESH_STAMP_FILE: &str = ".refreshed";
@@ -105,7 +107,11 @@ impl AdblockManager {
                             let _ = tx.send_blocking(shards);
                         }
                         Err(err) => {
-                            tracing::warn!(%err, "failed to load/compile initial adblock shards");
+                            let safe_err = redact_error_for_log(&err.to_string(), false);
+                            tracing::warn!(
+                                err = %safe_err,
+                                "failed to load/compile initial adblock shards"
+                            );
                         }
                     });
 
@@ -288,7 +294,8 @@ impl AdblockManager {
                         let _ = tx.send_blocking(shards);
                     }
                     Err(err) => {
-                        tracing::warn!(%err, "background adblock list refresh failed");
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(err = %safe_err, "background adblock list refresh failed");
                     }
                 }
             });
@@ -339,7 +346,12 @@ impl AdblockManager {
             match self.store.save_future(&id, &bytes).await {
                 Ok(filter) => compiled.push(filter),
                 Err(err) => {
-                    tracing::warn!(%err, shard = %id, "WebKit failed to compile adblock shard");
+                    let safe_err = redact_error_for_log(&err.to_string(), false);
+                    tracing::warn!(
+                        err = %safe_err,
+                        shard = %id,
+                        "WebKit failed to compile adblock shard"
+                    );
                 }
             }
         }

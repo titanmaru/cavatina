@@ -74,53 +74,174 @@ pub fn redact_host_for_log(raw: &str, is_private: bool) -> String {
     }
 }
 
-/// Redacts embedded URIs, `FIDO:/` payloads, and control characters from third-party
-/// error strings before logging.
+/// Redacts embedded URIs, `FIDO:/` payloads, inline `user:pass@host` credentials,
+/// and control/BiDi characters from third-party error strings before logging.
 ///
-/// When `is_private` is `true`, all embedded URIs are replaced with `"[private]"`.
+/// Handles both standalone tokens and wrapped Rust `Debug` / `key=value` formats
+/// (for example `BadUri("https://user:pass@example.com/path?token=1")`).
+/// When `is_private` is `true`, all embedded URIs and credentials are replaced with
+/// `"[private]"`.
 pub fn redact_error_for_log(raw: &str, is_private: bool) -> String {
     let mut out = String::with_capacity(raw.len().min(256));
-    let mut first = true;
-    for token in raw.split_whitespace() {
-        if !first {
-            out.push(' ');
-        }
-        first = false;
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut last_was_space = false;
 
-        let trimmed = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
-            )
-        });
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("fido:/") {
+    while i < len {
+        // 1. Check for embedded `FIDO:/...` (case-insensitive) at a token boundary.
+        if is_token_boundary(raw, i) && starts_with_ignore_ascii_case(&raw[i..], "fido:/") {
+            let end = scan_uri_span_end(raw, i);
             out.push_str(if is_private {
                 "[private]"
             } else {
                 "fido:[redacted]"
             });
-        } else if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("ws://")
-            || lower.starts_with("wss://")
-            || lower.starts_with("file://")
-            || lower.starts_with("data:")
-            || lower.starts_with("javascript:")
-            || lower.starts_with("blob:")
+            last_was_space = false;
+            i = end;
+            continue;
+        }
+
+        // 2. Check for embedded URI with authority (`scheme://...`) or known opaque schemes.
+        if is_token_boundary(raw, i)
+            && let Some(uri_end) = match_embedded_uri_end(raw, i)
         {
+            let span = &raw[i..uri_end];
+            let trimmed = span.trim_end_matches([':', '.']);
+            let trailing = &span[trimmed.len()..];
             out.push_str(&redact_uri_for_log(trimmed, is_private));
-        } else if is_private && trimmed.contains("://") {
-            out.push_str("[private]");
-        } else {
-            for ch in token.chars() {
-                if !ch.is_control() && !is_bidi_char(ch) {
-                    out.push(ch);
-                }
+            out.push_str(trailing);
+            last_was_space = false;
+            i = uri_end;
+            continue;
+        }
+
+        // 3. Check for standalone inline credentials (`user:pass@host...`) without a scheme.
+        if is_token_boundary(raw, i)
+            && let Some((cred_end, host_part)) = match_inline_credentials(raw, i)
+        {
+            if is_private {
+                out.push_str("[private]");
+            } else {
+                out.push_str(&redact_host_for_log(host_part, false));
+            }
+            last_was_space = false;
+            i = cred_end;
+            continue;
+        }
+
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+
+        if ch.is_whitespace() {
+            if !last_was_space && !out.is_empty() {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else if !ch.is_control() && !is_bidi_char(ch) {
+            out.push(ch);
+            last_was_space = false;
+        }
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_token_boundary(s: &str, byte_idx: usize) -> bool {
+    if byte_idx == 0 {
+        return true;
+    }
+    let Some(prev) = s[..byte_idx].chars().next_back() else {
+        return true;
+    };
+    !(prev.is_ascii_alphanumeric() || matches!(prev, '+' | '-' | '.' | '_'))
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_uri_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || is_bidi_char(ch)
+        || matches!(ch, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')
+}
+
+fn scan_uri_span_end(s: &str, start: usize) -> usize {
+    let mut idx = start;
+    for ch in s[start..].chars() {
+        if is_uri_delimiter(ch) {
+            break;
+        }
+        idx += ch.len_utf8();
+    }
+    idx
+}
+
+fn match_embedded_uri_end(s: &str, start: usize) -> Option<usize> {
+    let rest = &s[start..];
+    let opaque_prefixes = ["data:", "javascript:", "blob:", "mailto:", "about:"];
+    for prefix in opaque_prefixes {
+        if starts_with_ignore_ascii_case(rest, prefix) {
+            let end = scan_uri_span_end(s, start);
+            if end > start + prefix.len() {
+                return Some(end);
             }
         }
     }
-    out
+
+    // Match RFC 3986 scheme followed by `://`
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    for (offset, ch) in chars {
+        if ch == ':' {
+            if rest[offset..].starts_with("://") {
+                let end = scan_uri_span_end(s, start);
+                if end > start + offset + 3 {
+                    return Some(end);
+                }
+            }
+            return None;
+        }
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
+            return None;
+        }
+    }
+    None
+}
+
+fn match_inline_credentials(s: &str, start: usize) -> Option<(usize, &str)> {
+    let end = scan_uri_span_end(s, start);
+    if end <= start {
+        return None;
+    }
+    let token = &s[start..end];
+    let (userinfo, host_part) = token.split_once('@')?;
+    if userinfo.is_empty()
+        || host_part.is_empty()
+        || userinfo.contains("::")
+        || userinfo.contains("://")
+        || userinfo.contains('=')
+        || userinfo.contains('/')
+        || !userinfo.contains(':')
+    {
+        return None;
+    }
+    let (user, pass) = userinfo.split_once(':')?;
+    if user.is_empty() || pass.is_empty() {
+        return None;
+    }
+    Some((end, host_part))
 }
 
 fn is_bidi_char(ch: char) -> bool {
@@ -203,5 +324,65 @@ mod tests {
         let fido = "qr failed for FIDO:/12345678901234567890";
         assert!(!redact_error_for_log(fido, false).contains("1234567890"));
         assert!(redact_error_for_log(fido, true).contains("[private]"));
+    }
+
+    #[test]
+    fn redact_error_scrubs_wrapped_debug_key_value_and_inline_credentials() {
+        let wrapped = concat!(
+            r#"Websocket(BadUri("wss://alice:s3cr3t@tunnel.example.com:8443/cable?tok=tok_123#frag"))"#,
+            " uri=https://bob:pw_456@corp.example/secret/page?session=sess_789",
+            r#" qr=Qr("FIDO:/98765432109876543210")"#,
+            " proxy=carol:pass_999@proxy.internal/api",
+            " local=file:///home/victim/.config/secret.toml",
+            "\ninjected-line",
+        );
+
+        let normal = redact_error_for_log(wrapped, false);
+        for forbidden in [
+            "alice",
+            "s3cr3t",
+            "cable",
+            "tok_123",
+            "frag",
+            "bob",
+            "pw_456",
+            "secret/page",
+            "sess_789",
+            "9876543210",
+            "carol",
+            "pass_999",
+            "victim",
+            "secret.toml",
+            "\n",
+        ] {
+            assert!(
+                !normal.contains(forbidden),
+                "normal redacted error leaked '{forbidden}': {normal}"
+            );
+        }
+        assert!(normal.contains("wss:[redacted]") || normal.contains("https://corp.example"));
+        assert!(normal.contains("https://corp.example"));
+        assert!(normal.contains("fido:[redacted]"));
+        assert!(normal.contains("file:[redacted]"));
+        assert!(normal.contains("proxy.internal"));
+
+        let private = redact_error_for_log(wrapped, true);
+        for forbidden in [
+            "tunnel.example.com",
+            "corp.example",
+            "proxy.internal",
+            "alice",
+            "bob",
+            "carol",
+            "9876543210",
+            "victim",
+            "\n",
+        ] {
+            assert!(
+                !private.contains(forbidden),
+                "private redacted error leaked '{forbidden}': {private}"
+            );
+        }
+        assert!(private.contains("[private]"));
     }
 }
