@@ -143,14 +143,19 @@ fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Resu
 
     for hop in 0..=MAX_FILTER_REDIRECTS {
         let mut response = agent.get(current.as_str()).call().map_err(|err| {
-            CoreError::InvalidState(format!("failed to fetch filter list {current}: {err}"))
+            let safe_url = crate::redact::redact_uri_for_log(current.as_str(), false);
+            let safe_err = crate::redact::redact_error_for_log(&err.to_string(), false);
+            CoreError::InvalidState(format!(
+                "failed to fetch filter list {safe_url}: {safe_err}"
+            ))
         })?;
 
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_FILTER_REDIRECTS {
+                let safe_url = crate::redact::redact_uri_for_log(initial_url.as_str(), false);
                 return Err(CoreError::InvalidState(format!(
-                    "too many redirects fetching filter list {initial_url}"
+                    "too many redirects fetching filter list {safe_url}"
                 )));
             }
             let location = response
@@ -158,8 +163,9 @@ fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Resu
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
+                    let safe_url = crate::redact::redact_uri_for_log(current.as_str(), false);
                     CoreError::InvalidState(format!(
-                        "redirect response missing valid Location header for {current}"
+                        "redirect response missing valid Location header for {safe_url}"
                     ))
                 })?;
             current = resolve_and_validate_redirect(&current, location)?;
@@ -172,12 +178,17 @@ fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Resu
             .limit(MAX_FILTER_LIST_BYTES)
             .read_to_string()
             .map_err(|err| {
-                CoreError::InvalidState(format!("failed to read filter list {current}: {err}"))
+                let safe_url = crate::redact::redact_uri_for_log(current.as_str(), false);
+                let safe_err = crate::redact::redact_error_for_log(&err.to_string(), false);
+                CoreError::InvalidState(format!(
+                    "failed to read filter list {safe_url}: {safe_err}"
+                ))
             });
     }
 
+    let safe_url = crate::redact::redact_uri_for_log(initial_url.as_str(), false);
     Err(CoreError::InvalidState(format!(
-        "too many redirects fetching filter list {initial_url}"
+        "too many redirects fetching filter list {safe_url}"
     )))
 }
 

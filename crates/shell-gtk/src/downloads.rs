@@ -478,7 +478,6 @@ fn attach_download(ui: &DownloadsUi, download: &webkit6::Download, download_dir:
         if ui.active_count() >= MAX_ACTIVE_DOWNLOADS {
             tracing::warn!(
                 limit = MAX_ACTIVE_DOWNLOADS,
-                suggested,
                 "cancelled download exceeding concurrent download cap"
             );
             dl.cancel();

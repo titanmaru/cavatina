@@ -241,11 +241,13 @@ pub fn handle_tls_load_error(
     view: &webkit6::WebView,
     failing_uri: &str,
     errors: TlsCertificateFlags,
+    is_private: bool,
 ) -> bool {
     let reasons = describe_tls_errors(errors);
     let html = render_tls_error_html(failing_uri, &reasons);
     view.load_alternate_html(&html, failing_uri, None);
-    tracing::warn!(%failing_uri, ?errors, "blocked page with TLS certificate errors");
+    let safe_uri = browser_core::redact_uri_for_log(failing_uri, is_private);
+    tracing::warn!(uri = %safe_uri, ?errors, "blocked page with TLS certificate errors");
     true
 }
 
