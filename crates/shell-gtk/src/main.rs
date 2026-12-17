@@ -406,15 +406,25 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, || {
             let private_uri = redact_uri_for_log(
-                "https://privuser:privpass@secret-bank.example/account?acct=999888#bal",
+                "https://privuser:privpass@secret-bank.example/account,comma_priv?acct=999888#bal",
                 true,
             );
             let private_host = redact_host_for_log("secret-bank.example", true);
             let private_err = redact_error_for_log(
-                r#"Websocket(BadUri("wss://u:p@secret-bank.example/ws?tok=priv_tok")) FIDO:/112233445566"#,
+                concat!(
+                    r#"Websocket(BadUri("wss://u:p@secret-bank.example/ws,priv_comma?tok=priv_tok"))"#,
+                    " ipv6=https://[2001:db8:dead::1]:8443/priv_ipv6?k=ipv6_priv_secret",
+                    " inline=data:text/html;charset=utf-8;base64,cHJpdl9kYXRhX3NlY3JldA",
+                    " FIDO:/112233445566",
+                ),
                 true,
             );
+            let passkey_err = passkey_bridge::PasskeyError::Bluetooth(
+                "https://[2001:db8:dead::1]:8443/priv_ipv6,comma_priv data:text/plain;base64,cHJpdl9kYXRhX3NlY3JldA"
+                    .to_owned(),
+            );
             tracing::warn!(
+                category = %passkey_err.log_category(),
                 uri = %private_uri,
                 rp_id = %private_host,
                 err = %private_err,
@@ -422,13 +432,22 @@ mod tests {
             );
 
             let normal_uri = redact_uri_for_log(
-                "https://normuser:normpass@public.example:8443/secret/path?code=oauth_777#sec",
+                "https://normuser:normpass@public.example:8443/secret/path,norm_comma?code=oauth_777#sec",
+                false,
+            );
+            let normal_edge_err = redact_error_for_log(
+                concat!(
+                    "comma=https://alice:pw@comma.example/doc,norm_comma_tok?k=1 ",
+                    "ipv6=https://[2001:db8:cafe::2]:8443/secret/norm_ipv6_path?tok=norm_ipv6_tok ",
+                    "data=data:text/html;charset=utf-8;base64,bm9ybV9kYXRhX3NlY3JldA",
+                ),
                 false,
             );
             let safe_filter_err = redact_error_for_log(&filter_err.to_string(), false);
             tracing::warn!(
                 uri = %normal_uri,
                 err = %safe_filter_err,
+                detail = %normal_edge_err,
                 "normal diagnostic event"
             );
         });
@@ -445,13 +464,24 @@ mod tests {
             "privuser",
             "privpass",
             "secret-bank.example",
+            "comma_priv",
             "999888",
+            "priv_comma",
             "priv_tok",
+            "2001:db8:dead::1",
+            "priv_ipv6",
+            "ipv6_priv_secret",
+            "cHJpdl9kYXRhX3NlY3JldA",
             "112233445566",
             "normuser",
             "normpass",
             "secret/path",
+            "norm_comma",
             "oauth_777",
+            "norm_comma_tok",
+            "norm_ipv6_path",
+            "norm_ipv6_tok",
+            "bm9ybV9kYXRhX3NlY3JldA",
             "alice",
             "s3cr3t_filter",
             "priv.txt",
@@ -464,8 +494,12 @@ mod tests {
             );
         }
 
+        assert!(rendered.contains("category=bluetooth"));
         assert!(rendered.contains("[private]"));
         assert!(rendered.contains("https://public.example:8443"));
+        assert!(rendered.contains("https://comma.example"));
+        assert!(rendered.contains("https://[2001:db8:cafe::2]:8443"));
+        assert!(rendered.contains("data:[redacted]"));
         assert!(rendered.contains("http://lists.example.com"));
         Ok(())
     }

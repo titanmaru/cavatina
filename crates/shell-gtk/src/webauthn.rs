@@ -263,13 +263,23 @@ pub fn create_webauthn_webview(
             let origin = match validate_origin(&raw_uri) {
                 Ok(origin) => origin,
                 Err(err) => {
-                    let safe_uri = redact_uri_for_log(&raw_uri, is_private);
-                    let safe_err = redact_error_for_log(&err.to_string(), is_private);
-                    tracing::warn!(
-                        err = %safe_err,
-                        uri = %safe_uri,
-                        "rejected WebAuthn request from insecure origin"
-                    );
+                    let category = err.log_category();
+                    if is_private {
+                        tracing::warn!(
+                            category = %category,
+                            uri = "[private]",
+                            "rejected WebAuthn request from insecure origin"
+                        );
+                    } else {
+                        let safe_uri = redact_uri_for_log(&raw_uri, false);
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(
+                            category = %category,
+                            err = %safe_err,
+                            uri = %safe_uri,
+                            "rejected WebAuthn request from insecure origin"
+                        );
+                    }
                     reply.return_error_message(&err.dom_error_string());
                     return true;
                 }
@@ -278,8 +288,17 @@ pub fn create_webauthn_webview(
             let request = match parse_js_request(&origin, raw_json.as_str()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let safe_err = redact_error_for_log(&err.to_string(), is_private);
-                    tracing::warn!(err = %safe_err, "failed to parse WebAuthn JS request");
+                    let category = err.log_category();
+                    if is_private {
+                        tracing::warn!(category = %category, "failed to parse WebAuthn JS request");
+                    } else {
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(
+                            category = %category,
+                            err = %safe_err,
+                            "failed to parse WebAuthn JS request"
+                        );
+                    }
                     reply.return_error_message(&err.dom_error_string());
                     return true;
                 }
@@ -559,8 +578,17 @@ fn present_passkey_dialog(
                     active.resolve_once(&jsc_ctx, &json);
                 }
                 Ok(Err(err)) => {
-                    let safe_err = redact_error_for_log(&err.to_string(), is_private);
-                    tracing::warn!(err = %safe_err, "passkey ceremony failed");
+                    let category = err.log_category();
+                    if is_private {
+                        tracing::warn!(category = %category, "passkey ceremony failed");
+                    } else {
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(
+                            category = %category,
+                            err = %safe_err,
+                            "passkey ceremony failed"
+                        );
+                    }
                     active.reject_once(&err.dom_error_string());
                 }
                 Err(_) => {

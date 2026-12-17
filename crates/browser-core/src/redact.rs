@@ -78,10 +78,16 @@ pub fn redact_host_for_log(raw: &str, is_private: bool) -> String {
 /// and control/BiDi characters from third-party error strings before logging.
 ///
 /// Handles both standalone tokens and wrapped Rust `Debug` / `key=value` formats
-/// (for example `BadUri("https://user:pass@example.com/path?token=1")`).
-/// When `is_private` is `true`, all embedded URIs and credentials are replaced with
-/// `"[private]"`.
+/// (for example `BadUri("https://user:pass@example.com/path?token=1")`), including
+/// comma-containing paths, bracketed IPv6 hosts, and `data:` URIs.
+///
+/// When `is_private` is `true`, always returns `"[private]"` without forwarding
+/// arbitrary third-party error text so Private-mode diagnostics can never retain
+/// sensitive values. Callers in Private mode should log a fixed error category.
 pub fn redact_error_for_log(raw: &str, is_private: bool) -> String {
+    if is_private {
+        return "[private]".to_owned();
+    }
     let mut out = String::with_capacity(raw.len().min(256));
     let bytes = raw.as_bytes();
     let len = bytes.len();
@@ -92,11 +98,11 @@ pub fn redact_error_for_log(raw: &str, is_private: bool) -> String {
         // 1. Check for embedded `FIDO:/...` (case-insensitive) at a token boundary.
         if is_token_boundary(raw, i) && starts_with_ignore_ascii_case(&raw[i..], "fido:/") {
             let end = scan_uri_span_end(raw, i);
-            out.push_str(if is_private {
-                "[private]"
-            } else {
-                "fido:[redacted]"
-            });
+            let span = &raw[i..end];
+            let trimmed = span.trim_end_matches([':', '.', ',', ';']);
+            let trailing = &span[trimmed.len()..];
+            out.push_str("fido:[redacted]");
+            out.push_str(trailing);
             last_was_space = false;
             i = end;
             continue;
@@ -107,9 +113,9 @@ pub fn redact_error_for_log(raw: &str, is_private: bool) -> String {
             && let Some(uri_end) = match_embedded_uri_end(raw, i)
         {
             let span = &raw[i..uri_end];
-            let trimmed = span.trim_end_matches([':', '.']);
+            let trimmed = span.trim_end_matches([':', '.', ',', ';']);
             let trailing = &span[trimmed.len()..];
-            out.push_str(&redact_uri_for_log(trimmed, is_private));
+            out.push_str(&redact_uri_for_log(trimmed, false));
             out.push_str(trailing);
             last_was_space = false;
             i = uri_end;
@@ -120,11 +126,12 @@ pub fn redact_error_for_log(raw: &str, is_private: bool) -> String {
         if is_token_boundary(raw, i)
             && let Some((cred_end, host_part)) = match_inline_credentials(raw, i)
         {
-            if is_private {
-                out.push_str("[private]");
-            } else {
-                out.push_str(&redact_host_for_log(host_part, false));
-            }
+            let span = &raw[i..cred_end];
+            let trailing_len = span.len() - span.trim_end_matches([':', '.', ',', ';']).len();
+            let trailing = &span[span.len() - trailing_len..];
+            let host_trimmed = host_part.trim_end_matches([':', '.', ',', ';']);
+            out.push_str(&redact_host_for_log(host_trimmed, false));
+            out.push_str(trailing);
             last_was_space = false;
             i = cred_end;
             continue;
@@ -171,14 +178,25 @@ fn is_uri_delimiter(ch: char) -> bool {
     ch.is_whitespace()
         || ch.is_control()
         || is_bidi_char(ch)
-        || matches!(ch, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')
+        || matches!(ch, '"' | '\'' | ')' | '}' | '>')
 }
 
 fn scan_uri_span_end(s: &str, start: usize) -> usize {
     let mut idx = start;
+    let mut bracket_depth: usize = 0;
     for ch in s[start..].chars() {
         if is_uri_delimiter(ch) {
             break;
+        }
+        match ch {
+            '[' => bracket_depth = bracket_depth.saturating_add(1),
+            ']' => {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+            }
+            _ => {}
         }
         idx += ch.len_utf8();
     }
@@ -367,22 +385,47 @@ mod tests {
         assert!(normal.contains("proxy.internal"));
 
         let private = redact_error_for_log(wrapped, true);
-        for forbidden in [
-            "tunnel.example.com",
-            "corp.example",
-            "proxy.internal",
-            "alice",
-            "bob",
-            "carol",
-            "9876543210",
-            "victim",
-            "\n",
-        ] {
+        assert_eq!(private, "[private]");
+    }
+
+    #[test]
+    fn redact_error_handles_comma_paths_bracketed_ipv6_and_data_uris() {
+        let cases = [
+            (
+                "load failed for https://alice:pw@comma.example/report,secret_comma_tok?k=v, retrying",
+                "https://comma.example,",
+                &["alice", "secret_comma_tok", "k=v"][..],
+            ),
+            (
+                "connect failed [https://[2001:db8:cafe::1]:8443/private/ipv6_secret?tok=ipv6_tok]",
+                "[https://[2001:db8:cafe::1]:8443]",
+                &["ipv6_secret", "ipv6_tok"][..],
+            ),
+            (
+                "blocked uri=data:text/html;charset=utf-8;base64,c2VjcmV0X2RhdGFfdXJp; done",
+                "uri=data:[redacted];",
+                &["charset", "base64", "c2VjcmV0X2RhdGFfdXJp"][..],
+            ),
+        ];
+
+        for (raw, expected_normal, forbidden) in cases {
+            let normal = redact_error_for_log(raw, false);
             assert!(
-                !private.contains(forbidden),
-                "private redacted error leaked '{forbidden}': {private}"
+                normal.contains(expected_normal),
+                "expected '{expected_normal}' in normal output: {normal}"
             );
+            for needle in forbidden {
+                assert!(
+                    !normal.contains(needle),
+                    "normal output leaked '{needle}': {normal}"
+                );
+            }
+
+            let private = redact_error_for_log(raw, true);
+            assert_eq!(private, "[private]");
+            for needle in forbidden {
+                assert!(!private.contains(needle));
+            }
         }
-        assert!(private.contains("[private]"));
     }
 }

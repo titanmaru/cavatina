@@ -41,6 +41,19 @@ impl PasskeyError {
     pub fn dom_error_string(&self) -> String {
         self.to_string()
     }
+
+    /// Fixed, privacy-safe error category for diagnostic logging (especially in Private mode).
+    pub fn log_category(&self) -> &'static str {
+        match self {
+            Self::InsecureOrigin(_) => "insecure_origin",
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::Bluetooth(_) => "bluetooth",
+            Self::Authenticator(_) => "authenticator",
+            Self::Serialization(_) => "serialization",
+        }
+    }
 }
 
 /// Validated and normalized WebAuthn ceremony request.
@@ -114,7 +127,7 @@ pub fn validate_origin(raw_uri: &str) -> Result<Url, PasskeyError> {
         None => format!("{scheme}://{domain}"),
     };
 
-    Url::parse(&origin_str).map_err(|_| PasskeyError::InsecureOrigin(raw_uri.into()))
+    Url::parse(&origin_str).map_err(|_| PasskeyError::InsecureOrigin("invalid origin".into()))
 }
 
 /// Maximum allowed size in bytes for an incoming JavaScript WebAuthn JSON request.
