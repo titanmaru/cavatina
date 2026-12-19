@@ -940,7 +940,7 @@ mod tests {
             state: Rc::clone(&state),
         };
 
-        let ctx = gtk4::glib::MainContext::default();
+        let ctx = gtk4::glib::MainContext::new();
         let outcome: Result<(), String> = ctx.block_on(async {
             // Startup acquires the single writer lock with a due refresh queued.
             pipeline.state.borrow_mut().begin_startup_writer(true);
@@ -1048,7 +1048,7 @@ mod tests {
             state: Rc::clone(&state),
         };
 
-        let ctx = gtk4::glib::MainContext::default();
+        let ctx = gtk4::glib::MainContext::new();
         let gen1: Vec<String> = (0..MAX_ADBLOCK_SHARDS)
             .map(|i| format!("[{{\"g\":1,\"i\":{i}}}]"))
             .collect();
