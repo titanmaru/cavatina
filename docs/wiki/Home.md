@@ -4,6 +4,10 @@ Welcome to the **Cavatina** documentation — a fast, minimal, keyboard-first Ru
 
 Cavatina pairs native GTK4 + `libadwaita` chrome with WebKitGTK 6.0, pure-Rust iPhone Face ID passkeys (`caBLEv2`), compiled binary adblocking (`adblock-rust` + `WebKitUserContentFilterStore`), and strict Private window isolation.
 
+| Speed Dial & Matte Chrome | `Ctrl+K` Quick Switcher |
+| --- | --- |
+| ![Cavatina Speed Dial and matte libadwaita chrome](../screenshots/speed-dial.png) | ![Cavatina Ctrl+K Quick Switcher](../screenshots/quick-switcher.png) |
+
 ## What Makes Cavatina Different
 
 - **Native Linux desktop citizenship** — ~10 MiB thin-LTO release binary using native `libadwaita` widgets (`AdwTabBar`, `AdwTabOverview`, `AdwOverlaySplitView`, `AdwPreferencesDialog`, `AdwAlertDialog`).

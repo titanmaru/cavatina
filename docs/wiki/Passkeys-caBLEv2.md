@@ -8,6 +8,10 @@ Linux desktop browsers often fall short with **iPhone Face ID / Android cross-de
 - `github.com` (discoverable passkey sign-in)
 - `dash.cloudflare.com` (passkey sign-in)
 
+| QR Proximity Pairing (`caBLEv2`) | Phone Confirmation |
+| --- | --- |
+| ![Cavatina caBLEv2 passkey QR modal on webauthn.io](../screenshots/passkey-qr.png) | ![Cavatina waiting for phone confirmation modal](../screenshots/passkey-confirm.png) |
+
 ## End-to-End Flow
 
 ```mermaid

@@ -14,6 +14,16 @@
 
 Cavatina is a classic Opera / Netscape restomod for 2026: calm native `libadwaita` chrome, pure-Rust iPhone Face ID passkeys (`caBLEv2`), compiled binary adblocking, strict Private window isolation, and zero AI sidebars, crypto wallets, telemetry, or account nags.
 
+## Screenshots
+
+| Speed Dial & Matte Chrome | `Ctrl+K` Quick Switcher |
+| --- | --- |
+| ![Cavatina Speed Dial and matte libadwaita chrome](docs/screenshots/speed-dial.png) | ![Cavatina Ctrl+K Quick Switcher](docs/screenshots/quick-switcher.png) |
+
+| Native iPhone Passkey QR (`caBLEv2`) | Phone Confirmation Modal |
+| --- | --- |
+| ![Cavatina caBLEv2 passkey QR modal on webauthn.io](docs/screenshots/passkey-qr.png) | ![Cavatina waiting for phone confirmation modal](docs/screenshots/passkey-confirm.png) |
+
 ## Why Cavatina?
 
 - **Native speed & restraint** — Thin-LTO, symbol-stripped release binary (`~10 MiB`) built directly on GTK4 + `libadwaita` + WebKitGTK 6.0. No bundled Chromium/Electron runtime.
@@ -50,7 +60,7 @@ flowchart LR
 
 ## Documentation & Wiki
 
-Full technical guides live in [`docs/wiki/`](docs/wiki/Home.md):
+Full technical guides live on the **[GitHub Wiki](https://github.com/titanmaru/cavatina/wiki)** (source tracked in [`docs/wiki/`](docs/wiki/Home.md)):
 
 - **[Home](docs/wiki/Home.md)** — Quick overview & getting started
 - **[Architecture](docs/wiki/Architecture.md)** — Crate boundaries, `window/` split, Wayland/WebKitGTK 2.52 notes & hibernation
