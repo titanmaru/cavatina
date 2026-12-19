@@ -162,6 +162,7 @@ struct AutocompleteInner {
     selected_index: Cell<Option<usize>>,
     on_navigate: Rc<dyn Fn(String)>,
     on_manage_history: Rc<dyn Fn()>,
+    on_clear_history: Rc<dyn Fn() -> browser_core::Result<usize>>,
 }
 
 /// Non-intrusive address-bar autocomplete dropdown backed by visited history & bookmarks.
@@ -180,6 +181,7 @@ impl OmniboxAutocomplete {
         is_private: bool,
         on_navigate: Rc<dyn Fn(String)>,
         on_manage_history: Rc<dyn Fn()>,
+        on_clear_history: Rc<dyn Fn() -> browser_core::Result<usize>>,
     ) -> Self {
         let popover = gtk4::Popover::new();
         popover.set_autohide(false);
@@ -247,6 +249,7 @@ impl OmniboxAutocomplete {
             selected_index: Cell::new(None),
             on_navigate,
             on_manage_history,
+            on_clear_history,
         });
 
         if !is_private {
@@ -291,7 +294,7 @@ impl OmniboxAutocomplete {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                if let Err(err) = inner.storage.clear_history_and_last_session() {
+                if let Err(err) = (inner.on_clear_history)() {
                     tracing::warn!(%err, "failed to clear history from omnibox dropdown");
                 }
                 Self { inner }.refresh_suggestions();

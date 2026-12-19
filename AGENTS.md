@@ -10,12 +10,13 @@ Cavatina is a fast, minimal, Opera/Netscape-restomod web browser written in Rust
   - `session.rs`: Multi-window v2 session snapshots (`MultiWindowSessionSnapshot`, backward-compatible with legacy v1) with strict URL allowlist, BiDi title sanitization, and tab/window caps.
   - `workspace.rs`: Workspace, tab pinning, closed-tab reopen stack, and idle hibernation eligibility state machine.
   - `omnibox.rs`: URL/domain/bang resolver and fuzzy suggestion ranking.
+  - `redact.rs`: Privacy-safe diagnostic redaction (`redact_uri_for_log`, `redact_host_for_log`, `redact_error_for_log`).
   - `adblock.rs`: `adblock-rust` -> sharded WebKit Content Blocking JSON compiler + `ureq` (`TlsProvider::NativeTls`) HTTPS list refresher with hop-by-hop SSRF redirect validation.
 - **`crates/passkey-bridge`** — Pure-Rust WebAuthn hybrid transport (`caBLEv2`) with zero GUI dependencies:
   - `protocol.rs`: Authoritative origin checks (`https://` or `http://localhost`), W3C `clientDataJSON` origin (`origin().ascii_serialization()`), Public Suffix List (`psl`) `rpId` validation, and JSON parsing.
   - `cable.rs`: BlueZ BLE proximity advert, Noise P-256 WebSocket tunnel, CTAP2 registration/assertion normalization (including discoverable `userHandle` key `0x04`), QR matrix encoding, and mock-backend E2E tests.
 - **`crates/shell-gtk`** — Thin native GTK4 + `libadwaita` + WebKitGTK 6.0 presentation shell:
-  - `main.rs`: `GSK_RENDERER=gl` safe one-shot re-exec on Linux, `GApplication` single-instance lifecycle (`HANDLES_OPEN`, `--private`), startup crash detection, and clean shutdown marking.
+  - `main.rs`: `GSK_RENDERER=gl` safe one-shot re-exec on Linux, `GApplication` single-instance lifecycle (`HANDLES_COMMAND_LINE`, `--private`), startup crash detection, and clean shutdown marking.
   - `window.rs`: `SessionCoordinator` (multi-window tracking, live session snapshots, external URL routing), `AdwTabView`/`AdwTabBar`/`AdwTabOverview`, auto-hibernation sweep, WebKitGTK tuning, navigation policy, and shortcuts.
   - `session_restore_page.rs`: Native GTK4/`libadwaita` crash-recovery main page (zero WebView, zero JS bridge).
   - `omnibox_popup.rs`: Non-intrusive address-bar autocomplete dropdown (disabled in Private windows, exact row-ID history deletion).
@@ -30,9 +31,10 @@ Cavatina is a fast, minimal, Opera/Netscape-restomod web browser written in Rust
   - `clippy::expect_used = "deny"`
   - Applies everywhere, **including unit tests** (return `Result<(), Box<dyn std::error::Error>>` in tests).
 - **Private window isolation**:
-  - Private windows (`WindowMode::Private`) use `WebKitNetworkSession::new_ephemeral()` with ITP enabled and **must never** record history, query omnibox/side-panel/quick-switcher history, write sessions, or expose *Reopen Last Session*.
+  - **Strictly isolated:** Ephemeral `WebKitNetworkSession::new_ephemeral()` (cookies/cache/ITP/downloads), zero history writes/reads (omnibox, side panel, quick switcher), zero `site_prefs` zoom reads/writes, zero `sessions`/`last_session` writes, *Reopen Last Session* hidden, per-window `PermissionBar` state, ignored Normal `adblock_allowlist` (ephemeral per-window pause only), Private Preferences *Clear Cookies & Cache* scoped strictly to that Private session (and *Clear Browsing History* hidden), and all Private URIs/hosts/RP IDs redacted to `"[private]"` in diagnostic logs.
+  - **Intentionally shared (read-only / global browser UX):** General `config.toml` preferences (search engine, Opera bangs, appearance theme, hibernation timeout, global adblock on/off toggle) and user bookmarks / Speed Dial entries.
 - **History & session hygiene**:
-  - Wiping browsing history must always call `Storage::clear_history_and_last_session()` so *Reopen Last Session* cannot revive cleared URLs.
+  - Wiping browsing history must always go through `SessionCoordinator::clear_browsing_history()` (`Storage::clear_history_and_sessions()`), atomically wiping `history`, `last_session`, and `sessions` while preserving open tabs and pausing session re-persistence until post-clear browsing activity.
   - Recovery placeholder tabs (`is_recovery == true`) must never be serialized into `sessions`.
   - All SQLite queries must use `rusqlite::params![]`, escape `LIKE` wildcards, and keep migrations idempotent.
 - **WebAuthn & WebView boundaries**:

@@ -18,8 +18,8 @@ use adw::prelude::*;
 use browser_core::config::SPEED_DIAL_URL;
 use browser_core::{
     Config, MultiWindowSessionSnapshot, OmniboxInput, StartupSessionState, Storage, TabId,
-    WindowSession, WorkspaceManager, deserialize_multi_window_session,
-    serialize_multi_window_session,
+    WindowSession, WorkspaceManager, deserialize_multi_window_session, redact_error_for_log,
+    redact_host_for_log, redact_uri_for_log, serialize_multi_window_session,
 };
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -76,6 +76,8 @@ struct NormalWindowRecord {
     opener: WindowUrlOpener,
 }
 
+type RecoveryDismissHook = Rc<dyn Fn()>;
+
 /// Coordinates multi-window session snapshots, crash recovery state, and shared
 /// adblock filters across all browser windows in this process.
 pub struct SessionCoordinator {
@@ -84,7 +86,10 @@ pub struct SessionCoordinator {
     startup_state: RefCell<Option<StartupSessionState>>,
     normal_windows: RefCell<Vec<NormalWindowRecord>>,
     next_window_id: Cell<u64>,
+    recovery_dismiss_hooks: RefCell<Vec<(u64, RecoveryDismissHook)>>,
+    next_recovery_hook_id: Cell<u64>,
     recovery_pending: Cell<bool>,
+    session_persistence_paused_after_clear: Cell<bool>,
     shutting_down: Cell<bool>,
 }
 
@@ -97,7 +102,10 @@ impl SessionCoordinator {
             startup_state: RefCell::new(None),
             normal_windows: RefCell::new(Vec::new()),
             next_window_id: Cell::new(1),
+            recovery_dismiss_hooks: RefCell::new(Vec::new()),
+            next_recovery_hook_id: Cell::new(1),
             recovery_pending: Cell::new(false),
+            session_persistence_paused_after_clear: Cell::new(false),
             shutting_down: Cell::new(false),
         }
     }
@@ -126,6 +134,52 @@ impl SessionCoordinator {
 
     fn clear_recovery_pending(&self) {
         self.recovery_pending.set(false);
+    }
+
+    fn register_recovery_dismiss_hook(&self, hook: RecoveryDismissHook) -> u64 {
+        let id = self.next_recovery_hook_id.get();
+        self.next_recovery_hook_id.set(id.saturating_add(1));
+        self.recovery_dismiss_hooks.borrow_mut().push((id, hook));
+        id
+    }
+
+    fn unregister_recovery_dismiss_hook(&self, hook_id: u64) {
+        self.recovery_dismiss_hooks
+            .borrow_mut()
+            .retain(|(id, _)| *id != hook_id);
+    }
+
+    /// Atomically clears browsing history, `last_session`, and the live `sessions` row.
+    ///
+    /// Preserves currently open ordinary tabs in memory, replaces any visible crash
+    /// recovery preview placeholders with a fresh page, clears pending recovery state,
+    /// and pauses session re-persistence until the user performs a new normal-window
+    /// navigation or opens a new normal tab/window (so closing or crashing immediately
+    /// after clearing cannot resurrect cleared URLs).
+    pub fn clear_browsing_history(&self) -> browser_core::Result<usize> {
+        let deleted = self.storage.clear_history_and_sessions()?;
+        self.recovery_pending.set(false);
+        self.session_persistence_paused_after_clear.set(true);
+        let hooks: Vec<RecoveryDismissHook> = self
+            .recovery_dismiss_hooks
+            .borrow_mut()
+            .drain(..)
+            .map(|(_, hook)| hook)
+            .collect();
+        for hook in hooks {
+            hook();
+        }
+        Ok(deleted)
+    }
+
+    fn resume_session_persistence(&self) {
+        self.session_persistence_paused_after_clear.set(false);
+    }
+
+    fn can_persist_sessions(&self) -> bool {
+        !self.recovery_pending.get()
+            && !self.session_persistence_paused_after_clear.get()
+            && !self.shutting_down.get()
     }
 
     fn get_or_init_adblock(&self, cfg: &Config) -> AdblockManager {
@@ -222,7 +276,7 @@ impl SessionCoordinator {
     }
 
     fn persist_all_normal_windows(&self) {
-        if self.recovery_pending.get() || self.shutting_down.get() {
+        if !self.can_persist_sessions() {
             return;
         }
         self.save_normal_windows_snapshot();
@@ -309,8 +363,8 @@ impl SessionCoordinator {
         };
 
         // If this is the last normal window closing, persist it before unregistering
-        // so its tabs are remembered for the next launch.
-        if remaining_others == 0 && !self.recovery_pending.get() {
+        // so its tabs are remembered for the next launch (unless paused after clear/recovery).
+        if remaining_others == 0 && self.can_persist_sessions() {
             self.save_normal_windows_snapshot();
         }
 
@@ -318,14 +372,14 @@ impl SessionCoordinator {
             .borrow_mut()
             .retain(|rec| rec.id != window_id);
 
-        if remaining_others > 0 && !self.recovery_pending.get() {
+        if remaining_others > 0 && self.can_persist_sessions() {
             self.save_normal_windows_snapshot();
         }
     }
 
     /// Snapshots all open normal windows together, marks clean shutdown, and quits the app.
     pub fn quit_application(&self, app: &adw::Application) {
-        if !self.recovery_pending.get() {
+        if self.can_persist_sessions() {
             self.save_normal_windows_snapshot();
         }
         self.shutting_down.set(true);
@@ -354,7 +408,7 @@ impl SessionCoordinator {
 
 enum WindowStartup {
     Fresh,
-    InitialUrl(String),
+    InitialUrls(Vec<String>),
     RestoreWindow(WindowSession),
     Recovery(MultiWindowSessionSnapshot),
 }
@@ -395,6 +449,7 @@ struct TabEntry {
     session_state: Rc<RefCell<Option<webkit6::WebViewSessionState>>>,
     trusted_uri: Rc<RefCell<Option<String>>>,
     is_recovery: Rc<Cell<bool>>,
+    recovery_hook_id: Rc<Cell<Option<u64>>>,
     is_crashed: Rc<Cell<bool>>,
 }
 
@@ -479,21 +534,26 @@ pub fn launch_startup_windows(
     opener
 }
 
-/// Builds a fresh Cavatina browser window (normal persistent or private ephemeral).
-pub fn build_window(
+/// Builds a Private (ephemeral) Cavatina browser window, optionally opening initial URLs.
+pub fn build_private_window(
     app: &adw::Application,
     config: Rc<RefCell<Config>>,
     storage: Rc<Storage>,
     session_coord: Rc<SessionCoordinator>,
-    mode: WindowMode,
+    urls: Vec<String>,
 ) -> (adw::ApplicationWindow, WindowUrlOpener) {
+    let startup = if urls.is_empty() {
+        WindowStartup::Fresh
+    } else {
+        WindowStartup::InitialUrls(urls)
+    };
     build_window_with_startup(
         app,
         config,
         storage,
         session_coord,
-        mode,
-        WindowStartup::Fresh,
+        WindowMode::Private,
+        startup,
     )
 }
 
@@ -687,6 +747,11 @@ fn build_window_with_startup(
 
     window.set_content(Some(&overview));
 
+    let clear_history_cb: Rc<dyn Fn() -> browser_core::Result<usize>> = {
+        let session_coord = Rc::clone(&session_coord);
+        Rc::new(move || session_coord.clear_browsing_history())
+    };
+
     type PanelOpenCallback = Rc<dyn Fn(String)>;
     let panel_open_callback: Rc<RefCell<Option<PanelOpenCallback>>> = Rc::new(RefCell::new(None));
     let ac_nav_callback: Rc<RefCell<Option<PanelOpenCallback>>> = Rc::new(RefCell::new(None));
@@ -706,6 +771,7 @@ fn build_window_with_startup(
                     sv.set_show_sidebar(false);
                 }
             }),
+            Rc::clone(&clear_history_cb),
         )
     };
     split_view.set_sidebar(Some(side_panel.widget()));
@@ -730,6 +796,7 @@ fn build_window_with_startup(
                 }
                 side_panel_for_ac.focus_search();
             }),
+            Rc::clone(&clear_history_cb),
         )
     };
 
@@ -819,8 +886,19 @@ fn build_window_with_startup(
                 open_new_tab(&state, &ui, &initial_url, false);
             }
         }
-        WindowStartup::InitialUrl(url) => {
-            open_new_tab(&state, &ui, &url, false);
+        WindowStartup::InitialUrls(urls) => {
+            let mut opened = false;
+            for url in urls {
+                if is_allowed_external_open_uri(&url) {
+                    open_new_tab(&state, &ui, &url, false);
+                    opened = true;
+                }
+            }
+            if !opened {
+                let initial_url = initial_start_url(&ui);
+                let focus_bar = omnibox_display_text_for_uri(&initial_url).is_empty();
+                open_new_tab(&state, &ui, &initial_url, focus_bar);
+            }
         }
         _ => {
             let initial_url = initial_start_url(&ui);
@@ -998,6 +1076,20 @@ fn should_persist_session(is_private: bool) -> bool {
     !is_private
 }
 
+fn should_resume_session_persistence_after_navigation(
+    is_private: bool,
+    prev_uri: Option<&str>,
+    next_uri: &str,
+) -> bool {
+    if is_private {
+        return false;
+    }
+    if next_uri == SPEED_DIAL_URL || next_uri.strip_suffix('/') == Some(SPEED_DIAL_URL) {
+        return false;
+    }
+    prev_uri != Some(next_uri)
+}
+
 fn extract_zoom_origin(uri: &str) -> Option<String> {
     let parsed = url::Url::parse(uri).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -1031,8 +1123,14 @@ fn adjust_active_zoom(
         && let Some(origin) = extract_zoom_origin(uri.as_str())
         && let Err(err) = ui.storage.set_site_zoom(&origin, target)
     {
-        tracing::warn!(%err, %origin, "failed to save per-site zoom");
+        let safe_origin = redact_uri_for_log(&origin, false);
+        let safe_err = redact_error_for_log(&err.to_string(), false);
+        tracing::warn!(err = %safe_err, origin = %safe_origin, "failed to save per-site zoom");
     }
+}
+
+fn should_apply_saved_site_zoom(is_private: bool) -> bool {
+    !is_private
 }
 
 fn apply_saved_site_zoom(view: &webkit6::WebView, storage: &Storage, uri: &str) {
@@ -1051,7 +1149,9 @@ fn apply_saved_site_zoom(view: &webkit6::WebView, storage: &Storage, uri: &str) 
             }
         }
         Err(err) => {
-            tracing::warn!(%err, %origin, "failed to load per-site zoom");
+            let safe_origin = redact_uri_for_log(&origin, false);
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(err = %safe_err, origin = %safe_origin, "failed to load per-site zoom");
         }
     }
 }
@@ -1134,6 +1234,47 @@ fn restore_window_session(
     true
 }
 
+fn replace_recovery_tab_with_fresh_page(
+    tab_id: TabId,
+    entry: &TabEntry,
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+    target: &str,
+    persist_after: bool,
+) {
+    if !entry.is_recovery.replace(false) {
+        return;
+    }
+    if let Some(hook_id) = entry.recovery_hook_id.take() {
+        ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
+    }
+    let tab_still_open = state.borrow().pages.contains_key(&tab_id);
+    if !tab_still_open {
+        return;
+    }
+
+    let title = display_title_for_uri(target, "");
+    {
+        let mut st = state.borrow_mut();
+        let _ =
+            st.workspace_manager
+                .update_tab(tab_id, Some(target.to_owned()), Some(title.clone()));
+    }
+    entry.tab_page.set_title(&title);
+
+    let webview = wake_tab_if_needed(tab_id, entry, target, state, ui);
+    if ui.tab_view.selected_page().as_ref() == Some(&entry.tab_page) {
+        sync_omnibox_for_uri(ui, target);
+        ui.bookmark_btn.sync_for_url(target);
+        sync_shield_button_for_uri(ui, Some(target));
+        webview.grab_focus();
+    }
+
+    if persist_after {
+        persist_session_if_normal(state, ui);
+    }
+}
+
 fn attach_recovery_page(
     state: &Rc<RefCell<BrowserState>>,
     ui: &UiRefs,
@@ -1151,6 +1292,7 @@ fn attach_recovery_page(
 
     let trusted_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let is_recovery = Rc::new(Cell::new(true));
+    let recovery_hook_id = Rc::new(Cell::new(None));
     let webview_slot: Rc<RefCell<Option<webkit6::WebView>>> = Rc::new(RefCell::new(None));
     let tab_page = ui.tab_view.append(&container);
     tab_page.set_title("Restore Session");
@@ -1162,6 +1304,7 @@ fn attach_recovery_page(
         session_state: Rc::new(RefCell::new(None)),
         trusted_uri: Rc::clone(&trusted_uri),
         is_recovery: Rc::clone(&is_recovery),
+        recovery_hook_id: Rc::clone(&recovery_hook_id),
         is_crashed: Rc::new(Cell::new(false)),
     };
 
@@ -1170,6 +1313,24 @@ fn attach_recovery_page(
         st.pages.insert(tab_id, entry.clone());
         st.page_to_tab.insert(tab_page.clone(), tab_id);
     }
+
+    let dismiss_hook_id = {
+        let state = Rc::clone(state);
+        let ui_for_hook = ui.clone();
+        let entry = entry.clone();
+        ui.session_coord
+            .register_recovery_dismiss_hook(Rc::new(move || {
+                replace_recovery_tab_with_fresh_page(
+                    tab_id,
+                    &entry,
+                    &state,
+                    &ui_for_hook,
+                    SPEED_DIAL_URL,
+                    false,
+                );
+            }))
+    };
+    recovery_hook_id.set(Some(dismiss_hook_id));
 
     let on_restore = {
         let state = Rc::clone(state);
@@ -1185,23 +1346,8 @@ fn attach_recovery_page(
         let entry = entry.clone();
         Rc::new(move || {
             ui.session_coord.clear_recovery_pending();
-            entry.is_recovery.set(false);
             let target = initial_start_url(&ui);
-            let title = display_title_for_uri(&target, "");
-            {
-                let mut st = state.borrow_mut();
-                let _ = st.workspace_manager.update_tab(
-                    tab_id,
-                    Some(target.clone()),
-                    Some(title.clone()),
-                );
-            }
-            entry.tab_page.set_title(&title);
-            sync_omnibox_for_uri(&ui, &target);
-            ui.bookmark_btn.sync_for_url(&target);
-            let webview = wake_tab_if_needed(tab_id, &entry, &target, &state, &ui);
-            webview.grab_focus();
-            persist_session_if_normal(&state, &ui);
+            replace_recovery_tab_with_fresh_page(tab_id, &entry, &state, &ui, &target, true);
         })
     };
 
@@ -1255,6 +1401,7 @@ fn reopen_last_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     };
 
     ui.session_coord.clear_recovery_pending();
+    ui.session_coord.resume_session_persistence();
 
     let replaceable_page: Option<(TabId, adw::TabPage)> = {
         let st = state.borrow();
@@ -1301,6 +1448,9 @@ fn reopen_last_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
             };
             if let Some(entry) = removed_entry {
                 entry.is_recovery.set(false);
+                if let Some(hook_id) = entry.recovery_hook_id.take() {
+                    ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
+                }
                 let _old_view = entry.webview.borrow_mut().take();
                 *entry.session_state.borrow_mut() = None;
                 clear_box_children(&entry.container);
@@ -1572,6 +1722,11 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
                 if let Some(entry) = entry {
                     if entry.is_recovery.replace(false) {
                         ui_clone.session_coord.clear_recovery_pending();
+                    }
+                    if let Some(hook_id) = entry.recovery_hook_id.take() {
+                        ui_clone
+                            .session_coord
+                            .unregister_recovery_dismiss_hook(hook_id);
                     }
                     let _old_view = entry.webview.borrow_mut().take();
                     *entry.session_state.borrow_mut() = None;
@@ -2000,7 +2155,13 @@ fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
                     }
                 } else {
                     if let Err(err) = ui.storage.set_adblock_host_paused(&host_owned, paused) {
-                        tracing::warn!(%err, host = %host_owned, "failed to persist per-site adblock setting");
+                        let safe_host = redact_host_for_log(&host_owned, false);
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(
+                            err = %safe_err,
+                            host = %safe_host,
+                            "failed to persist per-site adblock setting"
+                        );
                     }
                     ui.adblock.set_host_paused(&host_owned, paused);
                     if let Some(view) = active_webview(&state, &ui) {
@@ -2256,9 +2417,7 @@ fn wire_app_menu(
             "Preferences…",
             Some("Ctrl+,"),
             &popover,
-            move || {
-                show_preferences_dialog(&ui.window, Rc::clone(&ui.config), Rc::clone(&ui.storage));
-            },
+            move || open_preferences_dialog(&ui),
         ));
     }
     {
@@ -2313,8 +2472,14 @@ fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, target: &
         };
 
         if let Some((tab_id, handles, title)) = active_pair {
+            if !ui.is_private {
+                ui.session_coord.resume_session_persistence();
+            }
             if handles.is_recovery.replace(false) {
                 ui.session_coord.clear_recovery_pending();
+            }
+            if let Some(hook_id) = handles.recovery_hook_id.take() {
+                ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
             }
             handles.is_crashed.set(false);
             handles.tab_page.set_title(&title);
@@ -2334,8 +2499,20 @@ fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, target: &
     open_new_tab(state, ui, target, false);
 }
 
+fn open_preferences_dialog(ui: &UiRefs) {
+    let session_coord = Rc::clone(&ui.session_coord);
+    show_preferences_dialog(
+        &ui.window,
+        Rc::clone(&ui.config),
+        ui.is_private,
+        ui.network_session.clone(),
+        Rc::new(move || session_coord.clear_browsing_history()),
+    );
+}
+
 fn open_new_normal_window(ui: &UiRefs) {
     ui.session_coord.clear_recovery_pending();
+    ui.session_coord.resume_session_persistence();
     let (win, _) = build_window_with_startup(
         &ui.app,
         Rc::clone(&ui.config),
@@ -2369,7 +2546,7 @@ fn open_private_window_at(ui: &UiRefs, url: &str) {
         Rc::clone(&ui.storage),
         Rc::clone(&ui.session_coord),
         WindowMode::Private,
-        WindowStartup::InitialUrl(url.to_owned()),
+        WindowStartup::InitialUrls(vec![url.to_owned()]),
     );
     win.present();
 }
@@ -2621,7 +2798,7 @@ fn wire_shortcuts(window: &adw::ApplicationWindow, state: &Rc<RefCell<BrowserSta
         }
 
         if ctrl_only && key == gtk4::gdk::Key::comma {
-            show_preferences_dialog(&ui.window, Rc::clone(&ui.config), Rc::clone(&ui.storage));
+            open_preferences_dialog(&ui);
             return gtk4::glib::Propagation::Stop;
         }
 
@@ -2753,6 +2930,7 @@ fn open_new_tab(
 ) -> adw::TabPage {
     if !ui.is_private {
         ui.session_coord.clear_recovery_pending();
+        ui.session_coord.resume_session_persistence();
     }
     let initial_title = display_title_for_uri(url, "");
     let tab_id = {
@@ -2827,6 +3005,7 @@ fn attach_tab_page(
         session_state: Rc::new(RefCell::new(None)),
         trusted_uri: Rc::clone(&trusted_uri),
         is_recovery: Rc::new(Cell::new(false)),
+        recovery_hook_id: Rc::new(Cell::new(None)),
         is_crashed: Rc::new(Cell::new(false)),
     };
 
@@ -2872,6 +3051,7 @@ fn spawn_tab_webview(
         &ui.window,
         &ui.adblock,
         ui.network_session.as_ref(),
+        ui.is_private,
     );
     webview.set_vexpand(true);
     webview.set_hexpand(true);
@@ -3004,9 +3184,12 @@ fn connect_webview_signals(
     state: &Rc<RefCell<BrowserState>>,
     ui: &UiRefs,
 ) {
-    webview.connect_load_failed_with_tls_errors(move |view, failing_uri, _cert, errors| {
-        crate::tls_error::handle_tls_load_error(view, failing_uri, errors)
-    });
+    {
+        let is_private = ui.is_private;
+        webview.connect_load_failed_with_tls_errors(move |view, failing_uri, _cert, errors| {
+            crate::tls_error::handle_tls_load_error(view, failing_uri, errors, is_private)
+        });
+    }
 
     {
         let permission_bar = ui.permission_bar.clone();
@@ -3081,7 +3264,8 @@ fn connect_webview_signals(
                 return;
             }
 
-            tracing::warn!(?reason, %url, "WebKit WebProcess terminated; showing recovery view");
+            let safe_url = redact_uri_for_log(&url, ui.is_private);
+            tracing::warn!(?reason, uri = %safe_url, "WebKit WebProcess terminated; showing recovery view");
             entry.is_crashed.set(true);
             let _dead_view = entry.webview.borrow_mut().take();
             *entry.session_state.borrow_mut() = None;
@@ -3165,7 +3349,9 @@ fn connect_webview_signals(
                 sync_webview_adblock_for_uri(&ui_for_load, view, uri.as_deref());
             } else if event == webkit6::LoadEvent::Committed {
                 committed_document.set(true);
-                if let Some(uri) = view.uri() {
+                if should_apply_saved_site_zoom(ui_for_load.is_private)
+                    && let Some(uri) = view.uri()
+                {
                     apply_saved_site_zoom(view, &storage, uri.as_str());
                 }
             }
@@ -3177,6 +3363,7 @@ fn connect_webview_signals(
         let tab_view = ui.tab_view.clone();
         let tab_page = tab_page.clone();
         let committed_document = Rc::clone(&committed_document);
+        let is_private = ui.is_private;
         webview.connect_decide_policy(move |view, decision, decision_type| {
             if decision_type == webkit6::PolicyDecisionType::Response {
                 if let Some(resp_decision) =
@@ -3203,8 +3390,10 @@ fn connect_webview_signals(
                         content_disposition.as_deref(),
                         response_uri.as_deref(),
                     ) {
+                        let safe_uri =
+                            redact_uri_for_log(response_uri.as_deref().unwrap_or(""), is_private);
                         tracing::info!(
-                            uri = response_uri.as_deref().unwrap_or(""),
+                            uri = %safe_uri,
                             mime = mime_type.as_deref().unwrap_or(""),
                             "routing response to download manager"
                         );
@@ -3266,7 +3455,8 @@ fn connect_webview_signals(
                 return false;
             }
 
-            tracing::warn!(%uri, "blocked untrusted navigation scheme");
+            let safe_uri = redact_uri_for_log(&uri, is_private);
+            tracing::warn!(uri = %safe_uri, "blocked untrusted navigation scheme");
             decision.ignore();
             true
         });
@@ -3300,11 +3490,27 @@ fn connect_webview_signals(
 
             tab_page.set_title(&title);
 
-            {
+            let prev_uri = {
                 let mut st = state.borrow_mut();
+                let prev_uri = st
+                    .workspace_manager
+                    .active_workspace()
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.url.clone());
                 let _ =
                     st.workspace_manager
                         .update_tab(tab_id, Some(uri.clone()), Some(title.clone()));
+                prev_uri
+            };
+
+            if should_resume_session_persistence_after_navigation(
+                ui.is_private,
+                prev_uri.as_deref(),
+                &uri,
+            ) {
+                ui.session_coord.resume_session_persistence();
             }
 
             if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
@@ -3319,7 +3525,9 @@ fn connect_webview_signals(
             if should_record_history(ui.is_private, &uri)
                 && let Err(err) = ui.storage.record_visit(&uri, &title, now_unix_secs_i64())
             {
-                tracing::warn!(%err, %uri, "failed to record visit");
+                let safe_uri = redact_uri_for_log(&uri, false);
+                let safe_err = redact_error_for_log(&err.to_string(), false);
+                tracing::warn!(err = %safe_err, uri = %safe_uri, "failed to record visit");
             }
 
             persist_session_if_normal(&state, &ui);
@@ -3796,5 +4004,189 @@ mod tests {
             omnibox_display_text_for_uri("https://github.com/titanmaru"),
             "https://github.com/titanmaru"
         );
+    }
+
+    #[test]
+    fn private_window_never_reads_saved_site_zoom() {
+        assert!(should_apply_saved_site_zoom(false));
+        assert!(!should_apply_saved_site_zoom(true));
+    }
+
+    #[test]
+    fn clear_browsing_history_prevents_resurrection_across_restart_crash_and_pending_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Rc::new(Storage::open_in_memory()?);
+        let prior_snap = serde_json::json!({
+            "version": 2,
+            "windows": [
+                {
+                    "tabs": [
+                        { "url": "https://secret.example/docs?token=1", "title": "Secret", "pinned": false }
+                    ],
+                    "active_index": 0,
+                    "width": 1280,
+                    "height": 820
+                },
+                {
+                    "tabs": [
+                        { "url": "https://second.example", "title": "Second", "pinned": false }
+                    ],
+                    "active_index": 0,
+                    "width": 1280,
+                    "height": 820
+                }
+            ],
+            "active_window_index": 0
+        })
+        .to_string();
+
+        // Simulate prior multi-window crash with history + live session.
+        storage.record_visit("https://secret.example/docs?token=1", "Secret", 100)?;
+        storage.save_session(&prior_snap, 100)?;
+        storage.set_clean_exit(false)?;
+
+        let coord = SessionCoordinator::new(Rc::clone(&storage));
+        coord.initialize_on_startup();
+        coord.set_recovery_pending(true);
+        assert!(coord.load_restorable_last_session().is_some());
+
+        // Clear while recovery is pending -> wipes history, last_session, and sessions; pauses re-persistence.
+        let cleared = coord.clear_browsing_history()?;
+        assert_eq!(cleared, 1);
+        assert!(storage.search_history("", 10)?.is_empty());
+        assert!(storage.load_session()?.is_none());
+        assert!(storage.load_last_session()?.is_none());
+        assert!(coord.load_restorable_last_session().is_none());
+        assert!(!coord.can_persist_sessions());
+
+        // Scenario A: Clean restart immediately after clear -> nothing resurrected.
+        coord.mark_clean_shutdown();
+        let after_clean = storage.begin_session_startup(200)?;
+        assert!(!after_clean.crashed);
+        assert_eq!(after_clean.last_session_json, None);
+
+        // Scenario B: Unexpected crash after clear -> nothing resurrected.
+        let after_crash = storage.begin_session_startup(300)?;
+        assert!(after_crash.crashed);
+        assert_eq!(after_crash.last_session_json, None);
+
+        // Post-clear new activity resumes session persistence cleanly.
+        coord.resume_session_persistence();
+        assert!(coord.can_persist_sessions());
+        Ok(())
+    }
+
+    #[test]
+    fn clear_browsing_history_dismisses_recovery_placeholders_and_preserves_ordinary_tabs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Rc::new(Storage::open_in_memory()?);
+        let prior_snap = serde_json::json!({
+            "version": 2,
+            "windows": [{
+                "tabs": [
+                    { "url": "https://cleared-secret.example/page", "title": "Secret", "pinned": false }
+                ],
+                "active_index": 0,
+                "width": 1280,
+                "height": 820
+            }],
+            "active_window_index": 0
+        })
+        .to_string();
+        storage.record_visit("https://cleared-secret.example/page", "Secret", 100)?;
+        storage.save_session(&prior_snap, 100)?;
+        storage.set_clean_exit(false)?;
+
+        let coord = SessionCoordinator::new(Rc::clone(&storage));
+        coord.initialize_on_startup();
+        coord.set_recovery_pending(true);
+
+        // Simulate a workspace containing one visible recovery placeholder tab AND one ordinary open tab.
+        let ws_mgr = Rc::new(RefCell::new(WorkspaceManager::new()));
+        let recovery_tab_id = ws_mgr
+            .borrow_mut()
+            .open_tab(SPEED_DIAL_URL, "Restore Session", 101);
+        let ordinary_tab_id = ws_mgr
+            .borrow_mut()
+            .open_tab("https://docs.rs", "Docs.rs", 102);
+
+        let replaced_count = Rc::new(Cell::new(0usize));
+        let dismissed_hook_id = {
+            let ws_mgr = Rc::clone(&ws_mgr);
+            let replaced_count = Rc::clone(&replaced_count);
+            coord.register_recovery_dismiss_hook(Rc::new(move || {
+                replaced_count.set(replaced_count.get() + 1);
+                let _ = ws_mgr.borrow_mut().update_tab(
+                    recovery_tab_id,
+                    Some(SPEED_DIAL_URL.to_owned()),
+                    Some("Speed Dial".to_owned()),
+                );
+            }))
+        };
+
+        // Also register and then unregister a hook for a previously closed recovery tab.
+        let closed_tab_fired = Rc::new(Cell::new(false));
+        let closed_hook_id = {
+            let closed_tab_fired = Rc::clone(&closed_tab_fired);
+            coord.register_recovery_dismiss_hook(Rc::new(move || {
+                closed_tab_fired.set(true);
+            }))
+        };
+        assert_ne!(dismissed_hook_id, closed_hook_id);
+        coord.unregister_recovery_dismiss_hook(closed_hook_id);
+
+        // Clearing while recovery is pending dismisses the active recovery preview,
+        // does not fire the closed tab hook, and preserves the ordinary tab untouched.
+        let deleted = coord.clear_browsing_history()?;
+        assert_eq!(deleted, 1);
+        assert_eq!(replaced_count.get(), 1);
+        assert!(!closed_tab_fired.get());
+        assert!(!coord.recovery_pending.get());
+        assert!(!coord.can_persist_sessions());
+        assert!(coord.load_restorable_last_session().is_none());
+
+        let ws = ws_mgr.borrow();
+        let tabs = &ws.active_workspace().tabs;
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].id, recovery_tab_id);
+        assert_eq!(tabs[0].title, "Speed Dial");
+        assert_eq!(tabs[0].url, SPEED_DIAL_URL);
+        assert_eq!(tabs[1].id, ordinary_tab_id);
+        assert_eq!(tabs[1].url, "https://docs.rs");
+        assert_eq!(tabs[1].title, "Docs.rs");
+
+        // Second clear does not re-fire drained hooks.
+        let _ = coord.clear_browsing_history()?;
+        assert_eq!(replaced_count.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn speed_dial_normalization_does_not_resume_paused_session_persistence() {
+        assert!(!should_resume_session_persistence_after_navigation(
+            false,
+            Some(SPEED_DIAL_URL),
+            "cavatina://speeddial/",
+        ));
+        assert!(!should_resume_session_persistence_after_navigation(
+            false,
+            Some("https://example.com"),
+            SPEED_DIAL_URL,
+        ));
+        assert!(!should_resume_session_persistence_after_navigation(
+            true,
+            Some(SPEED_DIAL_URL),
+            "https://example.com",
+        ));
+        assert!(!should_resume_session_persistence_after_navigation(
+            false,
+            Some("https://example.com"),
+            "https://example.com",
+        ));
+        assert!(should_resume_session_persistence_after_navigation(
+            false,
+            Some(SPEED_DIAL_URL),
+            "https://example.com",
+        ));
     }
 }

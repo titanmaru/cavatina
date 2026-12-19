@@ -1,12 +1,13 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::adblock_ui::AdblockManager;
 use adw::prelude::*;
+use browser_core::{redact_error_for_log, redact_host_for_log, redact_uri_for_log};
 use gtk4::prelude::*;
 use libadwaita as adw;
 use passkey_bridge::{
-    PasskeySession, PasskeyUiEvent, QrMatrix, parse_js_request, start_cable_ceremony,
+    PasskeyError, PasskeySession, PasskeyUiEvent, QrMatrix, parse_js_request, start_cable_ceremony,
     validate_origin,
 };
 use webkit6::prelude::*;
@@ -17,18 +18,128 @@ const MAX_BRIDGE_PAYLOAD_BYTES: usize = 65_536;
 const QR_DISPLAY_SIZE: i32 = 240;
 const QR_QUIET_MODULES: usize = 4;
 
-struct ActiveCeremony {
-    origin_ascii: String,
-    dialog: adw::Dialog,
-    session: Rc<RefCell<Option<PasskeySession>>>,
+/// Pure generation-fenced state machine enforcing single-flight passkey ceremonies,
+/// stale-completion immunity, and exactly-once terminal transitions.
+#[derive(Debug, Default)]
+struct CeremonyGate {
+    next_id: u64,
+    active: Option<(u64, String)>,
 }
 
-impl ActiveCeremony {
-    fn cancel_and_close(&self) {
+impl CeremonyGate {
+    fn try_begin(&mut self, origin_ascii: String) -> Option<u64> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.active = Some((id, origin_ascii));
+        Some(id)
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Returns `Some(id)` if an active ceremony should be cancelled due to origin change.
+    fn active_id_if_origin_changed(&self, new_origin: Option<&str>) -> Option<u64> {
+        let (id, active_origin) = self.active.as_ref()?;
+        if new_origin != Some(active_origin.as_str()) {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the currently active ceremony ID, if any.
+    fn active_id(&self) -> Option<u64> {
+        self.active.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Finishes `id` only if it is still the active ceremony. Returns `true` if `id`
+    /// transitioned from active -> finished, or `false` if `id` was already finished/stale.
+    fn finish_if_current(&mut self, id: u64) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == id)
+        {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct ActiveCeremonyUi {
+    id: u64,
+    dialog: adw::Dialog,
+    session: Rc<RefCell<Option<PasskeySession>>>,
+    reply: webkit6::ScriptMessageReply,
+    replied: Rc<Cell<bool>>,
+}
+
+impl ActiveCeremonyUi {
+    fn reject_once(&self, message: &str) -> bool {
+        if self.replied.replace(true) {
+            return false;
+        }
+        self.reply.return_error_message(message);
+        true
+    }
+
+    fn resolve_once(&self, jsc_ctx: &webkit6::javascriptcore::Context, json: &str) -> bool {
+        if self.replied.replace(true) {
+            return false;
+        }
+        let js_val = webkit6::javascriptcore::Value::new_string(jsc_ctx, Some(json));
+        self.reply.return_value(&js_val);
+        true
+    }
+
+    fn cancel_session_and_close_dialog(&self) {
         if let Some(mut active) = self.session.borrow_mut().take() {
             active.cancel();
         }
         self.dialog.close();
+    }
+}
+
+struct TabCeremonySlot {
+    gate: CeremonyGate,
+    ui: Option<Rc<ActiveCeremonyUi>>,
+}
+
+impl TabCeremonySlot {
+    fn new() -> Self {
+        Self {
+            gate: CeremonyGate::default(),
+            ui: None,
+        }
+    }
+
+    fn take_if_current(&mut self, id: u64) -> Option<Rc<ActiveCeremonyUi>> {
+        if !self.gate.finish_if_current(id) {
+            return None;
+        }
+        let ui = self.ui.take()?;
+        if ui.id == id { Some(ui) } else { None }
+    }
+}
+
+fn cancel_ceremony_if_current(
+    slot: &Rc<RefCell<TabCeremonySlot>>,
+    ceremony_id: u64,
+    reason_log: Option<&str>,
+) {
+    let taken = slot.borrow_mut().take_if_current(ceremony_id);
+    if let Some(active) = taken {
+        if let Some(msg) = reason_log {
+            tracing::info!("{msg}");
+        }
+        active.reject_once(&PasskeyError::Cancelled.dom_error_string());
+        active.cancel_session_and_close_dialog();
     }
 }
 
@@ -38,6 +149,7 @@ pub fn create_webauthn_webview(
     parent_window: &adw::ApplicationWindow,
     adblock: &AdblockManager,
     network_session: Option<&webkit6::NetworkSession>,
+    is_private: bool,
 ) -> webkit6::WebView {
     let ucm = webkit6::UserContentManager::new();
     adblock.attach(&ucm);
@@ -69,45 +181,47 @@ pub fn create_webauthn_webview(
 
     let webview = build_view(&ucm);
 
-    let active_ceremony: Rc<RefCell<Option<ActiveCeremony>>> = Rc::new(RefCell::new(None));
+    let ceremony_slot: Rc<RefCell<TabCeremonySlot>> = Rc::new(RefCell::new(TabCeremonySlot::new()));
 
     // Auto-cancel any active passkey ceremony if the tab navigates to a different origin.
     {
-        let active_ceremony = Rc::clone(&active_ceremony);
+        let ceremony_slot = Rc::clone(&ceremony_slot);
         webview.connect_uri_notify(move |view| {
-            let should_cancel = {
-                let active_ref = active_ceremony.borrow();
-                if let Some(active) = active_ref.as_ref() {
-                    let new_origin = view
-                        .uri()
-                        .and_then(|u| validate_origin(u.as_str()).ok())
-                        .map(|o| o.origin().ascii_serialization());
-                    new_origin.as_deref() != Some(active.origin_ascii.as_str())
-                } else {
-                    false
-                }
+            let cancel_id = {
+                let new_origin = view
+                    .uri()
+                    .and_then(|u| validate_origin(u.as_str()).ok())
+                    .map(|o| o.origin().ascii_serialization());
+                ceremony_slot
+                    .borrow()
+                    .gate
+                    .active_id_if_origin_changed(new_origin.as_deref())
             };
 
-            if should_cancel && let Some(active) = active_ceremony.borrow_mut().take() {
-                tracing::info!("cancelling passkey ceremony after cross-origin navigation");
-                active.cancel_and_close();
+            if let Some(id) = cancel_id {
+                cancel_ceremony_if_current(
+                    &ceremony_slot,
+                    id,
+                    Some("cancelling passkey ceremony after cross-origin navigation"),
+                );
             }
         });
     }
 
     // Auto-cancel if the WebView is destroyed (tab closed mid-ceremony).
     {
-        let active_ceremony = Rc::clone(&active_ceremony);
+        let ceremony_slot = Rc::clone(&ceremony_slot);
         webview.connect_destroy(move |_| {
-            if let Some(active) = active_ceremony.borrow_mut().take() {
-                active.cancel_and_close();
+            let cancel_id = ceremony_slot.borrow().gate.active_id();
+            if let Some(id) = cancel_id {
+                cancel_ceremony_if_current(&ceremony_slot, id, None);
             }
         });
     }
 
     let webview_weak = webview.downgrade();
     let window_weak = parent_window.downgrade();
-    let active_for_msg = Rc::clone(&active_ceremony);
+    let slot_for_msg = Rc::clone(&ceremony_slot);
 
     ucm.connect_script_message_with_reply_received(
         Some(HANDLER_NAME),
@@ -138,7 +252,7 @@ pub fn create_webauthn_webview(
                 return true;
             }
 
-            if active_for_msg.borrow().is_some() {
+            if slot_for_msg.borrow().gate.is_active() {
                 reply.return_error_message(
                     "OperationError: A passkey request is already in progress in this tab",
                 );
@@ -149,7 +263,23 @@ pub fn create_webauthn_webview(
             let origin = match validate_origin(&raw_uri) {
                 Ok(origin) => origin,
                 Err(err) => {
-                    tracing::warn!(%err, %raw_uri, "rejected WebAuthn request from insecure origin");
+                    let category = err.log_category();
+                    if is_private {
+                        tracing::warn!(
+                            category = %category,
+                            uri = "[private]",
+                            "rejected WebAuthn request from insecure origin"
+                        );
+                    } else {
+                        let safe_uri = redact_uri_for_log(&raw_uri, false);
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(
+                            category = %category,
+                            err = %safe_err,
+                            uri = %safe_uri,
+                            "rejected WebAuthn request from insecure origin"
+                        );
+                    }
                     reply.return_error_message(&err.dom_error_string());
                     return true;
                 }
@@ -158,7 +288,17 @@ pub fn create_webauthn_webview(
             let request = match parse_js_request(&origin, raw_json.as_str()) {
                 Ok(req) => req,
                 Err(err) => {
-                    tracing::warn!(%err, "failed to parse WebAuthn JS request");
+                    let category = err.log_category();
+                    if is_private {
+                        tracing::warn!(category = %category, "failed to parse WebAuthn JS request");
+                    } else {
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(
+                            category = %category,
+                            err = %safe_err,
+                            "failed to parse WebAuthn JS request"
+                        );
+                    }
                     reply.return_error_message(&err.dom_error_string());
                     return true;
                 }
@@ -167,16 +307,30 @@ pub fn create_webauthn_webview(
             let origin_ascii = origin.origin().ascii_serialization();
             let rp_id = request.rp_id().to_owned();
             let is_registration = request.is_registration();
-            tracing::info!(%rp_id, is_registration, "starting caBLEv2 passkey ceremony");
+
+            let Some(ceremony_id) = slot_for_msg.borrow_mut().gate.try_begin(origin_ascii) else {
+                reply.return_error_message(
+                    "OperationError: A passkey request is already in progress in this tab",
+                );
+                return true;
+            };
+
+            let safe_rp = redact_host_for_log(&rp_id, is_private);
+            tracing::info!(
+                rp_id = %safe_rp,
+                is_registration,
+                "starting caBLEv2 passkey ceremony"
+            );
 
             let session = start_cable_ceremony(origin, request);
             let parent = window_weak.upgrade();
             present_passkey_dialog(
                 parent.as_ref(),
-                &active_for_msg,
-                origin_ascii,
+                &slot_for_msg,
+                ceremony_id,
                 &rp_id,
                 is_registration,
+                is_private,
                 session,
                 jsc_ctx,
                 reply.clone(),
@@ -227,10 +381,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn present_passkey_dialog(
     parent: Option<&adw::ApplicationWindow>,
-    active_ceremony: &Rc<RefCell<Option<ActiveCeremony>>>,
-    origin_ascii: String,
+    ceremony_slot: &Rc<RefCell<TabCeremonySlot>>,
+    ceremony_id: u64,
     rp_id: &str,
     is_registration: bool,
+    is_private: bool,
     session: PasskeySession,
     jsc_ctx: webkit6::javascriptcore::Context,
     reply: webkit6::ScriptMessageReply,
@@ -344,21 +499,23 @@ fn present_passkey_dialog(
     let events_rx = session.events.clone();
     let result_rx = session.result.clone();
     let session_cell: Rc<RefCell<Option<PasskeySession>>> = Rc::new(RefCell::new(Some(session)));
+    let replied = Rc::new(Cell::new(false));
 
-    *active_ceremony.borrow_mut() = Some(ActiveCeremony {
-        origin_ascii,
+    let active_ui = Rc::new(ActiveCeremonyUi {
+        id: ceremony_id,
         dialog: dialog.clone(),
         session: Rc::clone(&session_cell),
+        reply,
+        replied: Rc::clone(&replied),
     });
 
+    ceremony_slot.borrow_mut().ui = Some(Rc::clone(&active_ui));
+
+    // User dismissing the dialog cancels this ceremony immediately and rejects the JS Promise once.
     {
-        let session_cell = Rc::clone(&session_cell);
-        let active_ceremony = Rc::clone(active_ceremony);
+        let ceremony_slot = Rc::clone(ceremony_slot);
         dialog.connect_closed(move |_| {
-            if let Some(mut active) = session_cell.borrow_mut().take() {
-                active.cancel();
-            }
-            let _ = active_ceremony.borrow_mut().take();
+            cancel_ceremony_if_current(&ceremony_slot, ceremony_id, None);
         });
     }
 
@@ -367,51 +524,75 @@ fn present_passkey_dialog(
     // Pump UI events from the background caBLE thread onto the GTK main context.
     {
         let qr_state = Rc::clone(&qr_state);
-        let qr_area = qr_area.clone();
-        let qr_frame = qr_frame.clone();
-        let status_label = status_label.clone();
+        let qr_area_weak = qr_area.downgrade();
+        let qr_frame_weak = qr_frame.downgrade();
+        let status_label_weak = status_label.downgrade();
+        let replied_check = Rc::clone(&replied);
         gtk4::glib::MainContext::default().spawn_local(async move {
             while let Ok(event) = events_rx.recv().await {
+                if replied_check.get() {
+                    break;
+                }
                 match event {
                     PasskeyUiEvent::QrCode { qr, .. } => {
                         *qr_state.borrow_mut() = Some(qr);
-                        qr_frame.set_visible(true);
-                        qr_area.queue_draw();
+                        if let Some(frame) = qr_frame_weak.upgrade() {
+                            frame.set_visible(true);
+                        }
+                        if let Some(area) = qr_area_weak.upgrade() {
+                            area.queue_draw();
+                        }
                     }
                     PasskeyUiEvent::Status(text) => {
-                        status_label.set_text(&text);
+                        if let Some(label) = status_label_weak.upgrade() {
+                            label.set_text(&text);
+                        }
                     }
                     PasskeyUiEvent::DismissQr => {
-                        qr_frame.set_visible(false);
+                        if let Some(frame) = qr_frame_weak.upgrade() {
+                            frame.set_visible(false);
+                        }
                     }
                 }
             }
         });
     }
 
-    // Await the terminal passkey result and resolve WebKit's pending JS Promise.
+    // Await the terminal passkey result and resolve WebKit's pending JS Promise ONLY if this
+    // ceremony generation is still active (never clobbers a newer ceremony or double-replies).
     {
-        let session_cell = Rc::clone(&session_cell);
-        let active_ceremony = Rc::clone(active_ceremony);
-        let dialog = dialog.clone();
+        let ceremony_slot = Rc::clone(ceremony_slot);
         gtk4::glib::MainContext::default().spawn_local(async move {
             let outcome = result_rx.recv().await;
-            let _ = session_cell.borrow_mut().take();
-            let _ = active_ceremony.borrow_mut().take();
-            dialog.close();
+            let Some(active) = ceremony_slot.borrow_mut().take_if_current(ceremony_id) else {
+                // Already cancelled/finished (possibly replaced by a newer ceremony).
+                return;
+            };
+
+            let _ = active.session.borrow_mut().take();
+            active.dialog.close();
 
             match outcome {
                 Ok(Ok(json)) => {
                     tracing::info!("passkey ceremony succeeded");
-                    let js_val = webkit6::javascriptcore::Value::new_string(&jsc_ctx, Some(&json));
-                    reply.return_value(&js_val);
+                    active.resolve_once(&jsc_ctx, &json);
                 }
                 Ok(Err(err)) => {
-                    tracing::warn!(%err, "passkey ceremony failed");
-                    reply.return_error_message(&err.dom_error_string());
+                    let category = err.log_category();
+                    if is_private {
+                        tracing::warn!(category = %category, "passkey ceremony failed");
+                    } else {
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(
+                            category = %category,
+                            err = %safe_err,
+                            "passkey ceremony failed"
+                        );
+                    }
+                    active.reject_once(&err.dom_error_string());
                 }
                 Err(_) => {
-                    reply.return_error_message("NotAllowedError: Passkey worker disconnected");
+                    active.reject_once("NotAllowedError: Passkey worker disconnected");
                 }
             }
         });
@@ -478,6 +659,43 @@ mod tests {
         assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn ceremony_gate_fences_stale_completions_and_enforces_single_flight() {
+        let mut gate = CeremonyGate::default();
+        let id1 = gate.try_begin("https://github.com".to_owned());
+        assert_eq!(id1, Some(1));
+        assert!(gate.is_active());
+
+        // Single-flight blocks concurrent ceremony.
+        assert_eq!(gate.try_begin("https://github.com".to_owned()), None);
+
+        // Same-origin navigation does not cancel; cross-origin navigation does.
+        assert_eq!(
+            gate.active_id_if_origin_changed(Some("https://github.com")),
+            None
+        );
+        assert_eq!(
+            gate.active_id_if_origin_changed(Some("https://evil.example")),
+            Some(1)
+        );
+
+        // Cancel id 1 -> transitions once; second finish of id 1 is a no-op.
+        assert!(gate.finish_if_current(1));
+        assert!(!gate.finish_if_current(1));
+        assert!(!gate.is_active());
+
+        // Start ceremony #2; delayed completion of stale ceremony #1 must NOT disturb #2.
+        let id2 = gate.try_begin("https://webauthn.io".to_owned());
+        assert_eq!(id2, Some(2));
+        assert!(!gate.finish_if_current(1));
+        assert_eq!(gate.active_id(), Some(2));
+
+        // Ceremony #2 finishes cleanly once.
+        assert!(gate.finish_if_current(2));
+        assert!(!gate.finish_if_current(2));
+        assert!(!gate.is_active());
     }
 
     #[test]

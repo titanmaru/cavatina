@@ -19,6 +19,10 @@ pub enum PasskeyError {
     #[error("NotAllowedError: The passkey operation was cancelled")]
     Cancelled,
 
+    /// Ceremony exceeded its allowed time budget.
+    #[error("NotAllowedError: The passkey operation timed out")]
+    Timeout,
+
     /// Bluetooth / caBLEv2 discovery or tunnel establishment failed.
     #[error("NotAllowedError: Bluetooth/caBLE error: {0}")]
     Bluetooth(String),
@@ -36,6 +40,19 @@ impl PasskeyError {
     /// Format this error as a DOM-compatible error string for the WebView JS bridge.
     pub fn dom_error_string(&self) -> String {
         self.to_string()
+    }
+
+    /// Fixed, privacy-safe error category for diagnostic logging (especially in Private mode).
+    pub fn log_category(&self) -> &'static str {
+        match self {
+            Self::InsecureOrigin(_) => "insecure_origin",
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::Bluetooth(_) => "bluetooth",
+            Self::Authenticator(_) => "authenticator",
+            Self::Serialization(_) => "serialization",
+        }
     }
 }
 
@@ -70,6 +87,14 @@ impl PasskeyRequest {
     pub fn is_registration(&self) -> bool {
         matches!(self, Self::Create { .. })
     }
+
+    /// Returns the site-requested WebAuthn ceremony timeout in milliseconds, if specified.
+    pub fn requested_timeout_ms(&self) -> Option<u32> {
+        match self {
+            Self::Create { options, .. } => options.public_key.timeout,
+            Self::Get { options, .. } => options.public_key.timeout,
+        }
+    }
 }
 
 /// Validate a WebView page URI and normalize it to a clean WebAuthn origin `Url`.
@@ -77,12 +102,13 @@ impl PasskeyRequest {
 /// Only `https://` with a non-empty domain host or `http://localhost` (with optional port)
 /// are permitted.
 pub fn validate_origin(raw_uri: &str) -> Result<Url, PasskeyError> {
-    let parsed = Url::parse(raw_uri).map_err(|_| PasskeyError::InsecureOrigin(raw_uri.into()))?;
+    let parsed =
+        Url::parse(raw_uri).map_err(|_| PasskeyError::InsecureOrigin("invalid URI".into()))?;
     let scheme = parsed.scheme();
     let domain = parsed
         .domain()
         .filter(|d| !d.is_empty())
-        .ok_or_else(|| PasskeyError::InsecureOrigin(raw_uri.into()))?;
+        .ok_or_else(|| PasskeyError::InsecureOrigin(format!("{scheme}: non-domain host")))?;
 
     let allowed = match scheme {
         "https" => true,
@@ -91,7 +117,9 @@ pub fn validate_origin(raw_uri: &str) -> Result<Url, PasskeyError> {
     };
 
     if !allowed {
-        return Err(PasskeyError::InsecureOrigin(raw_uri.into()));
+        return Err(PasskeyError::InsecureOrigin(format!(
+            "scheme '{scheme}' is not permitted"
+        )));
     }
 
     let origin_str = match parsed.port() {
@@ -99,7 +127,7 @@ pub fn validate_origin(raw_uri: &str) -> Result<Url, PasskeyError> {
         None => format!("{scheme}://{domain}"),
     };
 
-    Url::parse(&origin_str).map_err(|_| PasskeyError::InsecureOrigin(raw_uri.into()))
+    Url::parse(&origin_str).map_err(|_| PasskeyError::InsecureOrigin("invalid origin".into()))
 }
 
 /// Maximum allowed size in bytes for an incoming JavaScript WebAuthn JSON request.

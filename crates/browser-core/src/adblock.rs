@@ -143,14 +143,19 @@ fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Resu
 
     for hop in 0..=MAX_FILTER_REDIRECTS {
         let mut response = agent.get(current.as_str()).call().map_err(|err| {
-            CoreError::InvalidState(format!("failed to fetch filter list {current}: {err}"))
+            let safe_url = crate::redact::redact_uri_for_log(current.as_str(), false);
+            let safe_err = crate::redact::redact_error_for_log(&err.to_string(), false);
+            CoreError::InvalidState(format!(
+                "failed to fetch filter list {safe_url}: {safe_err}"
+            ))
         })?;
 
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_FILTER_REDIRECTS {
+                let safe_url = crate::redact::redact_uri_for_log(initial_url.as_str(), false);
                 return Err(CoreError::InvalidState(format!(
-                    "too many redirects fetching filter list {initial_url}"
+                    "too many redirects fetching filter list {safe_url}"
                 )));
             }
             let location = response
@@ -158,8 +163,9 @@ fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Resu
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
+                    let safe_url = crate::redact::redact_uri_for_log(current.as_str(), false);
                     CoreError::InvalidState(format!(
-                        "redirect response missing valid Location header for {current}"
+                        "redirect response missing valid Location header for {safe_url}"
                     ))
                 })?;
             current = resolve_and_validate_redirect(&current, location)?;
@@ -172,12 +178,17 @@ fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Resu
             .limit(MAX_FILTER_LIST_BYTES)
             .read_to_string()
             .map_err(|err| {
-                CoreError::InvalidState(format!("failed to read filter list {current}: {err}"))
+                let safe_url = crate::redact::redact_uri_for_log(current.as_str(), false);
+                let safe_err = crate::redact::redact_error_for_log(&err.to_string(), false);
+                CoreError::InvalidState(format!(
+                    "failed to read filter list {safe_url}: {safe_err}"
+                ))
             });
     }
 
+    let safe_url = crate::redact::redact_uri_for_log(initial_url.as_str(), false);
     Err(CoreError::InvalidState(format!(
-        "too many redirects fetching filter list {initial_url}"
+        "too many redirects fetching filter list {safe_url}"
     )))
 }
 
@@ -212,10 +223,13 @@ fn baseline_rule_lines() -> Vec<String> {
 }
 
 fn validate_https_filter_url(raw_url: &str) -> crate::Result<Url> {
-    let parsed = Url::parse(raw_url)?;
+    let safe_url = crate::redact::redact_uri_for_log(raw_url, false);
+    let parsed = Url::parse(raw_url).map_err(|err| {
+        CoreError::InvalidState(format!("invalid filter list URL {safe_url}: {err}"))
+    })?;
     if parsed.scheme() != "https" {
         return Err(CoreError::InvalidState(format!(
-            "filter list URL must use https:// scheme: {raw_url}"
+            "filter list URL must use https:// scheme: {safe_url}"
         )));
     }
     match parsed.host() {
@@ -243,7 +257,7 @@ fn validate_https_filter_url(raw_url: &str) -> crate::Result<Url> {
             Ok(parsed)
         }
         _ => Err(CoreError::InvalidState(format!(
-            "filter list URL host is missing or non-public: {raw_url}"
+            "filter list URL host is missing or non-public: {safe_url}"
         ))),
     }
 }
@@ -538,6 +552,40 @@ mod tests {
                 res.is_err(),
                 "expected redirect target '{blocked}' to be blocked"
             );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn filter_url_validation_errors_redact_sensitive_url_components() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let cases = [
+            (
+                "http://alice:s3cr3t@lists.example.com/private.txt?token=tok_999#frag",
+                &["alice", "s3cr3t", "private.txt", "tok_999", "frag"][..],
+            ),
+            (
+                "https://bob:pw_777@127.0.0.1:8443/internal/list.txt?api_key=key_888#sec",
+                &["bob", "pw_777", "internal", "list.txt", "key_888", "sec"][..],
+            ),
+            (
+                "file:///home/victim/.secret/rules.txt",
+                &["victim", ".secret", "rules.txt"][..],
+            ),
+        ];
+
+        for (raw, forbidden) in cases {
+            let err = match refresh_filter_lists(dir.path(), &[raw.to_owned()]) {
+                Ok(_) => return Err(format!("expected {raw} to be rejected").into()),
+                Err(err) => err.to_string(),
+            };
+            for needle in forbidden {
+                assert!(
+                    !err.contains(needle),
+                    "filter validation error leaked '{needle}': {err}"
+                );
+            }
         }
 
         Ok(())

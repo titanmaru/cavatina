@@ -331,6 +331,18 @@ impl Tunnel {
         CtapAuthenticator::new_with_info(self.info.to_owned(), self, ui_callback)
     }
 
+    /// Establishes a [CtapAuthenticator] after wrapping this [`Tunnel`] in a
+    /// custom [`Token`] adapter (for example, to enforce cancellation and
+    /// deadlines on transport operations).
+    pub fn into_authenticator_with<T2: Token, U: UiCallback>(
+        self,
+        wrap: impl FnOnce(Self) -> T2,
+        ui_callback: &U,
+    ) -> Option<CtapAuthenticator<'_, T2, U>> {
+        let info = self.info.to_owned();
+        CtapAuthenticator::new_with_info(info, wrap(self), ui_callback)
+    }
+
     pub(super) async fn send(&mut self, cmd: CableFrame) -> Result<(), WebauthnCError> {
         let cmd = cmd.to_bytes().ok_or(WebauthnCError::ApduConstruction)?;
         self.send_raw(&cmd).await

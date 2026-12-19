@@ -1,17 +1,167 @@
 //! caBLEv2 (hybrid transport) ceremony orchestration and QR matrix encoding.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use url::Url;
 use webauthn_authenticator_rs::AuthenticatorBackendHashedClientData;
-use webauthn_authenticator_rs::cable::connect_cable_authenticator;
+use webauthn_authenticator_rs::cable::connect_cable_tunnel;
 use webauthn_authenticator_rs::error::WebauthnCError;
+use webauthn_authenticator_rs::transport::Token;
 use webauthn_authenticator_rs::types::{CableRequestType, CableState, EnrollSampleStatus};
 use webauthn_authenticator_rs::ui::UiCallback;
-use webauthn_rs_proto::{PublicKeyCredential, RegisterPublicKeyCredential};
+use webauthn_rs_proto::{AuthenticatorTransport, PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::protocol::{PasskeyError, PasskeyRequest};
+
+const MIN_CEREMONY_TIMEOUT_MS: u64 = 1_000;
+const MAX_CEREMONY_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_CEREMONY_TIMEOUT_MS: u64 = 60_000;
+const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelState {
+    None,
+    Cancelled,
+    TimedOut,
+}
+
+async fn wait_cancel_state(rx: &mut tokio::sync::watch::Receiver<CancelState>) -> CancelState {
+    loop {
+        let state = *rx.borrow_and_update();
+        if state != CancelState::None {
+            return state;
+        }
+        if rx.changed().await.is_err() {
+            return CancelState::Cancelled;
+        }
+    }
+}
+
+fn cancel_state_to_error(state: CancelState) -> PasskeyError {
+    match state {
+        CancelState::TimedOut => PasskeyError::Timeout,
+        CancelState::Cancelled | CancelState::None => PasskeyError::Cancelled,
+    }
+}
+
+fn current_cancel_error(
+    cancel_rx: &tokio::sync::watch::Receiver<CancelState>,
+    deadline: tokio::time::Instant,
+) -> Option<PasskeyError> {
+    match *cancel_rx.borrow() {
+        CancelState::Cancelled => Some(PasskeyError::Cancelled),
+        CancelState::TimedOut => Some(PasskeyError::Timeout),
+        CancelState::None if tokio::time::Instant::now() >= deadline => Some(PasskeyError::Timeout),
+        CancelState::None => None,
+    }
+}
+
+async fn close_token_bounded<T: Token>(token: &mut T) {
+    let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, token.close()).await;
+}
+
+/// Transport wrapper that propagates ceremony cancellation and deadlines into
+/// every async `Token` operation (including synchronous `futures::executor::block_on`
+/// calls inside `CtapAuthenticator`) and closes the inner transport on abort.
+#[derive(Debug)]
+struct CancellableToken<T> {
+    inner: T,
+    deadline: tokio::time::Instant,
+    cancel_rx: tokio::sync::watch::Receiver<CancelState>,
+}
+
+impl<T> CancellableToken<T> {
+    fn new(
+        inner: T,
+        deadline: tokio::time::Instant,
+        cancel_rx: tokio::sync::watch::Receiver<CancelState>,
+    ) -> Self {
+        Self {
+            inner,
+            deadline,
+            cancel_rx,
+        }
+    }
+}
+
+#[async_trait]
+impl<T: Token> Token for CancellableToken<T> {
+    type Id = T::Id;
+
+    fn has_button(&self) -> bool {
+        self.inner.has_button()
+    }
+
+    fn get_transport(&self) -> AuthenticatorTransport {
+        self.inner.get_transport()
+    }
+
+    async fn transmit_raw<U>(&mut self, cbor: &[u8], ui: &U) -> Result<Vec<u8>, WebauthnCError>
+    where
+        U: UiCallback,
+    {
+        if current_cancel_error(&self.cancel_rx, self.deadline).is_some() {
+            close_token_bounded(&mut self.inner).await;
+            return Err(WebauthnCError::Cancelled);
+        }
+
+        let mut cancel_rx = self.cancel_rx.clone();
+        let deadline = self.deadline;
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_cancel_state(&mut cancel_rx) => None,
+            _ = tokio::time::sleep_until(deadline) => None,
+            res = self.inner.transmit_raw(cbor, ui) => Some(res),
+        };
+
+        match outcome {
+            Some(res) => res,
+            None => {
+                close_token_bounded(&mut self.inner).await;
+                Err(WebauthnCError::Cancelled)
+            }
+        }
+    }
+
+    async fn cancel(&mut self) -> Result<(), WebauthnCError> {
+        self.inner.cancel().await
+    }
+
+    async fn init(&mut self) -> Result<(), WebauthnCError> {
+        if current_cancel_error(&self.cancel_rx, self.deadline).is_some() {
+            close_token_bounded(&mut self.inner).await;
+            return Err(WebauthnCError::Cancelled);
+        }
+
+        let mut cancel_rx = self.cancel_rx.clone();
+        let deadline = self.deadline;
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_cancel_state(&mut cancel_rx) => None,
+            _ = tokio::time::sleep_until(deadline) => None,
+            res = self.inner.init() => Some(res),
+        };
+
+        match outcome {
+            Some(res) => res,
+            None => {
+                close_token_bounded(&mut self.inner).await;
+                Err(WebauthnCError::Cancelled)
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), WebauthnCError> {
+        close_token_bounded(&mut self.inner).await;
+        Ok(())
+    }
+}
 
 /// Square boolean matrix representing a QR code (`true` = dark module).
 #[derive(Debug, Clone)]
@@ -76,15 +226,39 @@ pub struct PasskeySession {
     pub events: async_channel::Receiver<PasskeyUiEvent>,
     /// Single terminal ceremony result (serialized WebAuthn JSON credential or error).
     pub result: async_channel::Receiver<Result<String, PasskeyError>>,
+    cancelled: Arc<AtomicBool>,
     cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    worker_done: async_channel::Receiver<()>,
 }
 
 impl PasskeySession {
     /// Request cancellation of the active passkey ceremony.
     pub fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         if let Some(tx) = self.cancel_tx.take() {
             let _ = tx.send(());
         }
+    }
+
+    #[cfg(test)]
+    fn wait_worker_exit(&self, max_wait: Duration) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < max_wait {
+            match self.worker_done.try_recv() {
+                Ok(()) | Err(async_channel::TryRecvError::Closed) => return true,
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        false
+    }
+}
+
+impl Drop for PasskeySession {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -164,30 +338,170 @@ impl UiCallback for BridgeUiCallback {
     }
 }
 
+/// Computes the clamped end-to-end ceremony timeout from the WebAuthn request options.
+pub fn effective_ceremony_timeout(request: &PasskeyRequest) -> Duration {
+    let ms = request
+        .requested_timeout_ms()
+        .map(u64::from)
+        .unwrap_or(DEFAULT_CEREMONY_TIMEOUT_MS)
+        .clamp(MIN_CEREMONY_TIMEOUT_MS, MAX_CEREMONY_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
 /// Start a caBLEv2 passkey ceremony on a dedicated background thread.
 pub fn start_cable_ceremony(origin: Url, request: PasskeyRequest) -> PasskeySession {
+    let timeout = effective_ceremony_timeout(&request);
+    start_ceremony_with_runner(
+        origin,
+        request,
+        timeout,
+        |rt, origin, request, ui_cb, deadline, cancel_state_rx| {
+            let req_type = if request.is_registration() {
+                CableRequestType::MakeCredential
+            } else {
+                CableRequestType::GetAssertion
+            };
+
+            let mut tunnel = rt.block_on(async {
+                let mut rx = cancel_state_rx.clone();
+                tokio::select! {
+                    biased;
+                    state = wait_cancel_state(&mut rx) => Err(cancel_state_to_error(state)),
+                    _ = tokio::time::sleep_until(deadline) => Err(PasskeyError::Timeout),
+                    res = connect_cable_tunnel(req_type, ui_cb) => {
+                        res.map_err(|e| PasskeyError::Bluetooth(format!("{e:?}")))
+                    }
+                }
+            })?;
+
+            if let Some(err) = current_cancel_error(&cancel_state_rx, deadline) {
+                rt.block_on(close_token_bounded(&mut tunnel));
+                return Err(err);
+            }
+
+            let mut auth = tunnel
+                .into_authenticator_with(
+                    |t| CancellableToken::new(t, deadline, cancel_state_rx.clone()),
+                    ui_cb,
+                )
+                .ok_or_else(|| {
+                    PasskeyError::Authenticator(
+                        "Authenticator supports no compatible CTAP2 version".into(),
+                    )
+                })?;
+
+            let remaining_ms = remaining_timeout_ms(deadline)?;
+            // webauthn-authenticator-rs internally uses futures::executor::block_on, which requires
+            // an entered Tokio reactor context rather than wrapping in rt.block_on.
+            let _guard = rt.enter();
+            execute_ceremony_with_backend_timeout(&mut auth, &origin, request, remaining_ms)
+        },
+    )
+}
+
+fn send_terminal_once(
+    completed: &AtomicBool,
+    result_tx: &async_channel::Sender<Result<String, PasskeyError>>,
+    outcome: Result<String, PasskeyError>,
+) {
+    if !completed.swap(true, Ordering::SeqCst) {
+        let _ = result_tx.send_blocking(outcome);
+    }
+}
+
+fn remaining_timeout_ms(deadline: tokio::time::Instant) -> Result<u32, PasskeyError> {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err(PasskeyError::Timeout);
+    }
+    let rem = deadline
+        .saturating_duration_since(now)
+        .as_millis()
+        .clamp(1, u128::from(MAX_CEREMONY_TIMEOUT_MS));
+    Ok(u32::try_from(rem).unwrap_or(60_000))
+}
+
+struct WorkerExitGuard {
+    #[cfg(test)]
+    done_tx: async_channel::Sender<()>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        {
+            let _ = self.done_tx.try_send(());
+            self.done_tx.close();
+        }
+    }
+}
+
+fn start_ceremony_with_runner<F>(
+    origin: Url,
+    request: PasskeyRequest,
+    timeout: Duration,
+    runner: F,
+) -> PasskeySession
+where
+    F: FnOnce(
+            &tokio::runtime::Runtime,
+            Url,
+            PasskeyRequest,
+            &BridgeUiCallback,
+            tokio::time::Instant,
+            tokio::sync::watch::Receiver<CancelState>,
+        ) -> Result<String, PasskeyError>
+        + Send
+        + 'static,
+{
     let (events_tx, events_rx) = async_channel::bounded::<PasskeyUiEvent>(32);
     let (result_tx, result_rx) = async_channel::bounded::<Result<String, PasskeyError>>(1);
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_worker = Arc::clone(&cancelled);
+    #[cfg(test)]
+    let (done_tx, worker_done) = async_channel::bounded::<()>(1);
 
     let result_tx_err = result_tx.clone();
+    #[cfg(test)]
+    let done_tx_err = done_tx.clone();
     let spawn_res = std::thread::Builder::new()
         .name("cavatina-passkey".into())
         .spawn(move || {
-            let outcome = run_ceremony(origin, request, events_tx, cancel_rx);
-            let _ = result_tx.send_blocking(outcome);
+            let _exit_guard = WorkerExitGuard {
+                #[cfg(test)]
+                done_tx,
+            };
+            run_ceremony_worker(
+                origin,
+                request,
+                timeout,
+                events_tx,
+                result_tx,
+                cancelled_worker,
+                cancel_rx,
+                runner,
+            );
         });
 
     if let Err(err) = spawn_res {
         let _ = result_tx_err.send_blocking(Err(PasskeyError::Authenticator(format!(
             "Failed to spawn passkey worker thread: {err}"
         ))));
+        #[cfg(test)]
+        {
+            let _ = done_tx_err.try_send(());
+            done_tx_err.close();
+        }
     }
 
     PasskeySession {
         events: events_rx,
         result: result_rx,
+        cancelled,
         cancel_tx: Some(cancel_tx),
+        #[cfg(test)]
+        worker_done,
     }
 }
 
@@ -199,51 +513,125 @@ fn build_passkey_runtime() -> Result<tokio::runtime::Runtime, PasskeyError> {
         .map_err(|e| PasskeyError::Authenticator(format!("Failed to build Tokio runtime: {e}")))
 }
 
-fn run_ceremony(
+#[allow(clippy::too_many_arguments)]
+fn run_ceremony_worker<F>(
     origin: Url,
     request: PasskeyRequest,
+    timeout: Duration,
     events_tx: async_channel::Sender<PasskeyUiEvent>,
+    result_tx: async_channel::Sender<Result<String, PasskeyError>>,
+    cancelled: Arc<AtomicBool>,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
-) -> Result<String, PasskeyError> {
-    let rt = build_passkey_runtime()?;
+    runner: F,
+) where
+    F: FnOnce(
+        &tokio::runtime::Runtime,
+        Url,
+        PasskeyRequest,
+        &BridgeUiCallback,
+        tokio::time::Instant,
+        tokio::sync::watch::Receiver<CancelState>,
+    ) -> Result<String, PasskeyError>,
+{
+    let completed = Arc::new(AtomicBool::new(false));
+    if cancelled.load(Ordering::SeqCst) {
+        events_tx.close();
+        send_terminal_once(&completed, &result_tx, Err(PasskeyError::Cancelled));
+        return;
+    }
+
+    let rt = match build_passkey_runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            events_tx.close();
+            send_terminal_once(&completed, &result_tx, Err(err));
+            return;
+        }
+    };
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (cancel_state_tx, cancel_state_rx) = tokio::sync::watch::channel(CancelState::None);
+
+    // Dedicated watcher on the Tokio worker thread propagates cancellation and
+    // end-to-end deadlines into both connect and CTAP2 transport operations and
+    // guarantees prompt terminal result delivery.
+    let watcher = {
+        let cancelled_watch = Arc::clone(&cancelled);
+        let completed_watch = Arc::clone(&completed);
+        let result_tx_watch = result_tx.clone();
+        let events_tx_watch = events_tx.clone();
+        rt.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel_rx => {
+                    cancelled_watch.store(true, Ordering::SeqCst);
+                    let _ = cancel_state_tx.send(CancelState::Cancelled);
+                    events_tx_watch.close();
+                    send_terminal_once(
+                        &completed_watch,
+                        &result_tx_watch,
+                        Err(PasskeyError::Cancelled),
+                    );
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = cancel_state_tx.send(CancelState::TimedOut);
+                    events_tx_watch.close();
+                    send_terminal_once(
+                        &completed_watch,
+                        &result_tx_watch,
+                        Err(PasskeyError::Timeout),
+                    );
+                }
+            }
+        })
+    };
 
     let ui_cb = BridgeUiCallback {
-        events_tx,
+        events_tx: events_tx.clone(),
         rp_id: request.rp_id().to_string(),
         is_registration: request.is_registration(),
     };
 
-    let req_type = if request.is_registration() {
-        CableRequestType::MakeCredential
-    } else {
-        CableRequestType::GetAssertion
+    let outcome = runner(
+        &rt,
+        origin,
+        request,
+        &ui_cb,
+        deadline,
+        cancel_state_rx.clone(),
+    );
+    watcher.abort();
+    events_tx.close();
+
+    let final_outcome = match *cancel_state_rx.borrow() {
+        CancelState::Cancelled => Err(PasskeyError::Cancelled),
+        CancelState::TimedOut => Err(PasskeyError::Timeout),
+        CancelState::None if cancelled.load(Ordering::SeqCst) => Err(PasskeyError::Cancelled),
+        CancelState::None => outcome,
     };
-
-    let mut auth = rt.block_on(async {
-        tokio::select! {
-            _ = cancel_rx => Err(PasskeyError::Cancelled),
-            res = connect_cable_authenticator(req_type, &ui_cb) => {
-                res.map_err(|e| PasskeyError::Bluetooth(format!("{e:?}")))
-            }
-        }
-    })?;
-
-    // webauthn-authenticator-rs internally uses futures::executor::block_on, which requires
-    // an entered Tokio reactor context rather than wrapping in rt.block_on.
-    let _guard = rt.enter();
-
-    execute_ceremony_with_backend(&mut auth, &origin, request)
+    send_terminal_once(&completed, &result_tx, final_outcome);
 }
 
+#[cfg(test)]
 fn execute_ceremony_with_backend(
     backend: &mut impl AuthenticatorBackendHashedClientData,
     origin: &Url,
     request: PasskeyRequest,
 ) -> Result<String, PasskeyError> {
+    let timeout_ms =
+        u32::try_from(effective_ceremony_timeout(&request).as_millis()).unwrap_or(60_000);
+    execute_ceremony_with_backend_timeout(backend, origin, request, timeout_ms)
+}
+
+fn execute_ceremony_with_backend_timeout(
+    backend: &mut impl AuthenticatorBackendHashedClientData,
+    origin: &Url,
+    request: PasskeyRequest,
+    timeout_ms: u32,
+) -> Result<String, PasskeyError> {
     match request {
         PasskeyRequest::Create { options, .. } => {
             let pk = options.public_key;
-            let timeout_ms = pk.timeout.map_or(60_000, |t| t.min(60_000));
             let client_data_json =
                 build_client_data_json("webauthn.create", &pk.challenge, origin)?;
             let client_data_hash = Sha256::digest(&client_data_json).to_vec();
@@ -256,7 +644,6 @@ fn execute_ceremony_with_backend(
         }
         PasskeyRequest::Get { options, .. } => {
             let pk = options.public_key;
-            let timeout_ms = pk.timeout.map_or(60_000, |t| t.min(60_000));
             let client_data_json = build_client_data_json("webauthn.get", &pk.challenge, origin)?;
             let client_data_hash = Sha256::digest(&client_data_json).to_vec();
             let mut cred = backend
@@ -271,7 +658,6 @@ fn execute_ceremony_with_backend(
                 .copied()
                 .unwrap_or(0);
             tracing::debug!(
-                origin = %origin.origin().ascii_serialization(),
                 cred_id_len = cred.raw_id.len(),
                 auth_data_len = cred.response.authenticator_data.len(),
                 auth_data_flags = format_args!("0x{auth_flags:02x}"),
@@ -805,6 +1191,285 @@ mod tests {
         assert_eq!(client_data["origin"], "https://github.com");
         assert_eq!(client_data["type"], "webauthn.get");
 
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct MockHangingToken {
+        in_flight_tx: Option<async_channel::Sender<()>>,
+        closed: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        command_count: usize,
+    }
+
+    impl Drop for MockHangingToken {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn build_mock_get_info_cbor() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut opts = BTreeMap::new();
+        opts.insert(
+            serde_cbor_2::Value::Text("uv".into()),
+            serde_cbor_2::Value::Bool(true),
+        );
+        let mut map = BTreeMap::new();
+        map.insert(
+            serde_cbor_2::Value::Integer(0x01),
+            serde_cbor_2::Value::Array(vec![serde_cbor_2::Value::Text("FIDO_2_0".into())]),
+        );
+        map.insert(
+            serde_cbor_2::Value::Integer(0x03),
+            serde_cbor_2::Value::Bytes(vec![0u8; 16]),
+        );
+        map.insert(
+            serde_cbor_2::Value::Integer(0x04),
+            serde_cbor_2::Value::Map(opts),
+        );
+        Ok(serde_cbor_2::to_vec(&serde_cbor_2::Value::Map(map))?)
+    }
+
+    #[async_trait]
+    impl Token for MockHangingToken {
+        type Id = ();
+
+        fn get_transport(&self) -> AuthenticatorTransport {
+            AuthenticatorTransport::Hybrid
+        }
+
+        async fn transmit_raw<U>(
+            &mut self,
+            _cbor: &[u8],
+            _ui: &U,
+        ) -> Result<Vec<u8>, WebauthnCError>
+        where
+            U: UiCallback,
+        {
+            self.command_count += 1;
+            if self.command_count == 1 {
+                // Respond to CtapAuthenticator::new()'s GetInfoRequest.
+                return build_mock_get_info_cbor().map_err(|_| WebauthnCError::Cbor);
+            }
+            if let Some(tx) = self.in_flight_tx.take() {
+                let _ = tx.try_send(());
+            }
+            // Simulate a phone/tunnel that stops responding mid-CTAP2 command.
+            std::future::pending::<Result<Vec<u8>, WebauthnCError>>().await
+        }
+
+        async fn cancel(&mut self) -> Result<(), WebauthnCError> {
+            Ok(())
+        }
+
+        async fn init(&mut self) -> Result<(), WebauthnCError> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), WebauthnCError> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn sample_get_request() -> Result<(Url, PasskeyRequest), Box<dyn std::error::Error>> {
+        let origin = validate_origin("https://github.com/login")?;
+        let req = parse_js_request(
+            &origin,
+            r#"{
+                "op": "get",
+                "publicKey": {
+                    "challenge": "Y2hhbGxlbmdlLWdpdGh1Yg",
+                    "rpId": "github.com",
+                    "allowCredentials": []
+                }
+            }"#,
+        )?;
+        Ok((origin, req))
+    }
+
+    #[test]
+    fn ceremony_enforces_end_to_end_timeout_during_connect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (origin, req) = sample_get_request()?;
+        let session = start_ceremony_with_runner(
+            origin,
+            req,
+            Duration::from_millis(80),
+            |rt, _origin, _req, _ui_cb, deadline, mut cancel_state_rx| {
+                rt.block_on(async {
+                    tokio::select! {
+                        biased;
+                        state = wait_cancel_state(&mut cancel_state_rx) => {
+                            Err(cancel_state_to_error(state))
+                        }
+                        _ = tokio::time::sleep_until(deadline) => Err(PasskeyError::Timeout),
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => Ok("{}".to_owned()),
+                    }
+                })
+            },
+        );
+        let outcome = session.result.recv_blocking()?;
+        assert!(matches!(outcome, Err(PasskeyError::Timeout)));
+        assert!(
+            session.wait_worker_exit(Duration::from_secs(1)),
+            "worker thread must exit promptly after connect timeout"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ceremony_enforces_end_to_end_timeout_through_ctap2_transport_and_cleans_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (origin, req) = sample_get_request()?;
+        let (in_flight_tx, in_flight_rx) = async_channel::bounded::<()>(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let closed_worker = Arc::clone(&closed);
+        let dropped_worker = Arc::clone(&dropped);
+
+        let start = std::time::Instant::now();
+        let session = start_ceremony_with_runner(
+            origin,
+            req,
+            Duration::from_millis(120),
+            move |rt, origin, req, ui_cb, deadline, cancel_state_rx| {
+                let token = CancellableToken::new(
+                    MockHangingToken {
+                        in_flight_tx: Some(in_flight_tx),
+                        closed: closed_worker,
+                        dropped: dropped_worker,
+                        command_count: 0,
+                    },
+                    deadline,
+                    cancel_state_rx,
+                );
+                let mut auth = rt
+                    .block_on(webauthn_authenticator_rs::ctap2::CtapAuthenticator::new(
+                        token, ui_cb,
+                    ))
+                    .ok_or_else(|| PasskeyError::Authenticator("mock auth init failed".into()))?;
+                let rem = remaining_timeout_ms(deadline)?;
+                let _guard = rt.enter();
+                execute_ceremony_with_backend_timeout(&mut auth, &origin, req, rem)
+            },
+        );
+
+        // Wait until the synchronous CTAP2 call is actively blocked in transport transmit_raw.
+        in_flight_rx.recv_blocking()?;
+
+        let outcome = session.result.recv_blocking()?;
+        assert!(matches!(outcome, Err(PasskeyError::Timeout)));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "timeout must return promptly without waiting for unresponsive transport"
+        );
+        assert!(
+            session.wait_worker_exit(Duration::from_secs(1)),
+            "worker thread must exit after transport timeout"
+        );
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "inner transport close() must run on timeout"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "inner transport and authenticator must be dropped on timeout"
+        );
+        assert!(session.events.is_closed());
+        assert!(session.result.recv_blocking().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ceremony_cancels_promptly_during_connect_and_ctap2_transport_with_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Cancel during connect phase
+        let (origin, req) = sample_get_request()?;
+        let mut session = start_ceremony_with_runner(
+            origin,
+            req,
+            Duration::from_secs(10),
+            |rt, _origin, _req, _ui_cb, deadline, mut cancel_state_rx| {
+                rt.block_on(async {
+                    tokio::select! {
+                        biased;
+                        state = wait_cancel_state(&mut cancel_state_rx) => {
+                            Err(cancel_state_to_error(state))
+                        }
+                        _ = tokio::time::sleep_until(deadline) => Err(PasskeyError::Timeout),
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => Ok("{}".to_owned()),
+                    }
+                })
+            },
+        );
+        let start = std::time::Instant::now();
+        session.cancel();
+        let outcome = session.result.recv_blocking()?;
+        assert!(matches!(outcome, Err(PasskeyError::Cancelled)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(
+            session.wait_worker_exit(Duration::from_secs(1)),
+            "worker thread must exit promptly after connect cancel"
+        );
+
+        // 2. Cancel while synchronous CTAP2 call is blocked inside transport transmit_raw
+        let (origin2, req2) = sample_get_request()?;
+        let (in_flight_tx, in_flight_rx) = async_channel::bounded::<()>(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let closed_worker = Arc::clone(&closed);
+        let dropped_worker = Arc::clone(&dropped);
+
+        let mut session2 = start_ceremony_with_runner(
+            origin2,
+            req2,
+            Duration::from_secs(10),
+            move |rt, origin, req, ui_cb, deadline, cancel_state_rx| {
+                let token = CancellableToken::new(
+                    MockHangingToken {
+                        in_flight_tx: Some(in_flight_tx),
+                        closed: closed_worker,
+                        dropped: dropped_worker,
+                        command_count: 0,
+                    },
+                    deadline,
+                    cancel_state_rx,
+                );
+                let mut auth = rt
+                    .block_on(webauthn_authenticator_rs::ctap2::CtapAuthenticator::new(
+                        token, ui_cb,
+                    ))
+                    .ok_or_else(|| PasskeyError::Authenticator("mock auth init failed".into()))?;
+                let rem = remaining_timeout_ms(deadline)?;
+                let _guard = rt.enter();
+                execute_ceremony_with_backend_timeout(&mut auth, &origin, req, rem)
+            },
+        );
+
+        in_flight_rx.recv_blocking()?;
+        let start2 = std::time::Instant::now();
+        session2.cancel();
+        let outcome2 = session2.result.recv_blocking()?;
+        assert!(matches!(outcome2, Err(PasskeyError::Cancelled)));
+        assert!(
+            start2.elapsed() < Duration::from_secs(1),
+            "cancel during CTAP2 must abort transport promptly"
+        );
+        assert!(
+            session2.wait_worker_exit(Duration::from_secs(1)),
+            "worker thread must exit promptly after CTAP2 cancel"
+        );
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "inner transport close() must run on cancellation"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "inner transport and authenticator must be dropped on cancellation"
+        );
+        assert!(session2.events.is_closed());
+        assert!(session2.result.recv_blocking().is_err());
         Ok(())
     }
 }

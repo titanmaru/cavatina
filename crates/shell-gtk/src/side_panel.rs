@@ -92,6 +92,7 @@ struct SidePanelInner {
     displayed_urls: RefCell<Vec<String>>,
     on_open_url: Rc<dyn Fn(String)>,
     on_close: Rc<dyn Fn()>,
+    on_clear_history: Rc<dyn Fn() -> browser_core::Result<usize>>,
 }
 
 /// Classic Opera `F4` collapsible side panel for Bookmarks and History.
@@ -109,6 +110,7 @@ impl SidePanel {
         is_private: bool,
         on_open_url: Rc<dyn Fn(String)>,
         on_close: Rc<dyn Fn()>,
+        on_clear_history: Rc<dyn Fn() -> browser_core::Result<usize>>,
     ) -> Self {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         root.set_width_request(PANEL_WIDTH_PX);
@@ -202,6 +204,7 @@ impl SidePanel {
             displayed_urls: RefCell::new(Vec::new()),
             on_open_url,
             on_close,
+            on_clear_history,
         });
 
         let weak = Rc::downgrade(&inner);
@@ -209,7 +212,10 @@ impl SidePanel {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if let Err(err) = inner.storage.clear_history_and_last_session() {
+            if inner.is_private {
+                return;
+            }
+            if let Err(err) = (inner.on_clear_history)() {
                 tracing::warn!(%err, "failed to clear history from side panel");
             }
             Self { inner }.refresh();

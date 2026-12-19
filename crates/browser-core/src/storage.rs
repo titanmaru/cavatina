@@ -299,14 +299,21 @@ impl Storage {
         Ok(deleted)
     }
 
-    /// Atomically deletes all browsing history entries and clears `last_session`
-    /// so "Reopen Last Session" cannot revive URLs after history has been wiped.
-    pub fn clear_history_and_last_session(&self) -> Result<usize> {
+    /// Atomically deletes all browsing history entries, `last_session`, and the live
+    /// `sessions` snapshot so neither *Reopen Last Session* nor startup promotion can
+    /// resurrect cleared URLs.
+    pub fn clear_history_and_sessions(&self) -> Result<usize> {
         let tx = TxGuard::begin_immediate(&self.conn)?;
         let deleted = self.clear_history()?;
         self.clear_last_session()?;
+        self.clear_session()?;
         tx.commit()?;
         Ok(deleted)
+    }
+
+    /// Backwards-compatible alias for [`Self::clear_history_and_sessions`].
+    pub fn clear_history_and_last_session(&self) -> Result<usize> {
+        self.clear_history_and_sessions()
     }
 
     /// Retrieves stored preferences for `origin`, if present.
@@ -832,13 +839,23 @@ mod tests {
     fn clear_history_and_last_session_wipes_both_atomically() -> TestResult {
         let storage = Storage::open_in_memory()?;
         storage.record_visit("https://secret.example", "Secret", 10)?;
+        storage.save_session(
+            r#"{"version":2,"windows":[{"tabs":[{"url":"https://secret.example","title":"Secret","pinned":false}],"active_index":0}],"active_window_index":0}"#,
+            15,
+        )?;
         storage.save_last_session(r#"{"version":2,"windows":[],"active_window_index":0}"#, 20)?;
+        assert!(storage.load_session()?.is_some());
         assert!(storage.load_last_session()?.is_some());
 
-        let deleted = storage.clear_history_and_last_session()?;
+        let deleted = storage.clear_history_and_sessions()?;
         assert_eq!(deleted, 1);
         assert!(storage.search_history("", 10)?.is_empty());
+        assert_eq!(storage.load_session()?, None);
         assert_eq!(storage.load_last_session()?, None);
+
+        // Next startup must not promote anything back into last_session.
+        let startup = storage.begin_session_startup(30)?;
+        assert_eq!(startup.last_session_json, None);
         Ok(())
     }
 

@@ -2,6 +2,7 @@ pub mod adblock;
 pub mod config;
 pub mod error;
 pub mod omnibox;
+pub mod redact;
 pub mod session;
 pub mod storage;
 pub mod workspace;
@@ -15,6 +16,7 @@ pub use error::{CoreError, Result};
 pub use omnibox::{
     OmniboxAction, OmniboxInput, OmniboxSuggestion, SuggestionSource, rank_suggestions,
 };
+pub use redact::{redact_error_for_log, redact_host_for_log, redact_uri_for_log};
 pub use session::{
     MAX_SESSION_TABS, MultiWindowSessionSnapshot, SESSION_SCHEMA_VERSION, SessionSnapshot,
     SessionTab, WindowSession, deserialize_multi_window_session, deserialize_session,

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use browser_core::{Config, Storage};
+use browser_core::Config;
 use gtk4::prelude::*;
 use libadwaita as adw;
 
@@ -95,11 +95,37 @@ fn save_config(config: &Config) {
     }
 }
 
+/// Determines which WebKit `NetworkSession` website-data clearing operates on.
+///
+/// Private windows must ONLY clear their own ephemeral session — never the Normal profile.
+fn target_network_session(
+    is_private: bool,
+    private_session: Option<&webkit6::NetworkSession>,
+) -> Option<webkit6::NetworkSession> {
+    if is_private {
+        private_session.cloned()
+    } else {
+        webkit6::NetworkSession::default()
+    }
+}
+
+/// Returns whether Preferences should show persistent Normal-profile browsing-history controls.
+pub fn should_show_persistent_history_clear(is_private: bool) -> bool {
+    !is_private
+}
+
 /// Builds and presents Cavatina's compact single-page Preferences dialog (`Ctrl+,`).
+///
+/// General settings (Search Engine, Session Restore, Auto-Hibernate, Appearance) are
+/// intentionally shared across windows. Privacy data clearing is strictly scoped:
+/// Private windows only clear their own ephemeral session and never expose or mutate
+/// Normal browsing history or cookies.
 pub fn show_preferences_dialog(
     parent: &adw::ApplicationWindow,
     config: Rc<RefCell<Config>>,
-    storage: Rc<Storage>,
+    is_private: bool,
+    private_network_session: Option<webkit6::NetworkSession>,
+    on_clear_history: Rc<dyn Fn() -> browser_core::Result<usize>>,
 ) {
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
@@ -109,7 +135,14 @@ pub fn show_preferences_dialog(
     let page = adw::PreferencesPage::new();
 
     // 1. General
-    let general_group = adw::PreferencesGroup::builder().title("General").build();
+    let general_group = if is_private {
+        adw::PreferencesGroup::builder()
+            .title("General")
+            .description("General preferences are shared across browser windows.")
+            .build()
+    } else {
+        adw::PreferencesGroup::builder().title("General").build()
+    };
 
     let search_labels: Vec<&str> = SEARCH_ENGINE_PRESETS
         .iter()
@@ -197,39 +230,46 @@ pub fn show_preferences_dialog(
         .title("Privacy &amp; Browsing Data")
         .build();
 
-    let clear_history_row = adw::ActionRow::builder()
-        .title("Clear Browsing History")
-        .subtitle("Remove saved visit history and last session snapshot")
-        .use_markup(false)
-        .build();
-    let clear_history_btn = gtk4::Button::builder()
-        .label("Clear")
-        .valign(gtk4::Align::Center)
-        .build();
-    clear_history_btn.add_css_class("flat");
-    clear_history_btn.add_css_class("destructive-action");
-    clear_history_row.add_suffix(&clear_history_btn);
-    {
-        let storage_ref = Rc::clone(&storage);
-        let row_weak = clear_history_row.downgrade();
-        clear_history_btn.connect_clicked(move |_| {
-            let Some(row) = row_weak.upgrade() else {
-                return;
-            };
-            match storage_ref.clear_history_and_last_session() {
-                Ok(_) => row.set_subtitle("History & last session cleared"),
-                Err(err) => {
-                    tracing::warn!(%err, "failed to clear browsing history");
-                    row.set_subtitle("Failed to clear history");
+    if should_show_persistent_history_clear(is_private) {
+        let clear_history_row = adw::ActionRow::builder()
+            .title("Clear Browsing History")
+            .subtitle("Remove saved visit history and session snapshots")
+            .use_markup(false)
+            .build();
+        let clear_history_btn = gtk4::Button::builder()
+            .label("Clear")
+            .valign(gtk4::Align::Center)
+            .build();
+        clear_history_btn.add_css_class("flat");
+        clear_history_btn.add_css_class("destructive-action");
+        clear_history_row.add_suffix(&clear_history_btn);
+        {
+            let clear_cb = Rc::clone(&on_clear_history);
+            let row_weak = clear_history_row.downgrade();
+            clear_history_btn.connect_clicked(move |_| {
+                let Some(row) = row_weak.upgrade() else {
+                    return;
+                };
+                match clear_cb() {
+                    Ok(_) => row.set_subtitle("History & session data cleared"),
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to clear browsing history");
+                        row.set_subtitle("Failed to clear history");
+                    }
                 }
-            }
-        });
+            });
+        }
+        privacy_group.add(&clear_history_row);
     }
-    privacy_group.add(&clear_history_row);
 
+    let clear_data_subtitle = if is_private {
+        "Clear cookies and cache for this Private window only"
+    } else {
+        "Sign out of websites and empty WebKit caches"
+    };
     let clear_data_row = adw::ActionRow::builder()
         .title("Clear Cookies & Cache")
-        .subtitle("Sign out of websites and empty WebKit caches")
+        .subtitle(clear_data_subtitle)
         .use_markup(false)
         .build();
     let clear_data_btn = gtk4::Button::builder()
@@ -243,8 +283,8 @@ pub fn show_preferences_dialog(
         let row_weak = clear_data_row.downgrade();
         let btn_weak = clear_data_btn.downgrade();
         clear_data_btn.connect_clicked(move |_| {
-            let Some(mgr) =
-                webkit6::NetworkSession::default().and_then(|s| s.website_data_manager())
+            let Some(mgr) = target_network_session(is_private, private_network_session.as_ref())
+                .and_then(|s| s.website_data_manager())
             else {
                 if let Some(row) = row_weak.upgrade() {
                     row.set_subtitle("Website data manager unavailable");
@@ -415,5 +455,13 @@ mod tests {
         assert_eq!(color_scheme_str_for_index(1), "light");
         assert_eq!(color_scheme_str_for_index(2), "dark");
         assert_eq!(color_scheme_str_for_index(42), "system");
+    }
+
+    #[test]
+    fn private_preferences_hide_normal_history_clear_and_isolate_session_target() {
+        assert!(should_show_persistent_history_clear(false));
+        assert!(!should_show_persistent_history_clear(true));
+        // Private mode without an ephemeral session must never fall back to NetworkSession::default().
+        assert!(target_network_session(true, None).is_none());
     }
 }
