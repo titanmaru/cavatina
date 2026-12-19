@@ -233,6 +233,29 @@ struct DownloadsUiWeak {
     parent_weak: glib::WeakRef<adw::ApplicationWindow>,
 }
 
+/// Formats the tooltip and accessible name for the Downloads header button.
+pub fn format_downloads_button_label(active: usize, failed: usize, total: usize) -> String {
+    if active > 0 {
+        format!("Downloads ({active} active)")
+    } else if failed > 0 {
+        format!("Downloads ({failed} failed)")
+    } else if total > 0 {
+        format!("Downloads ({total})")
+    } else {
+        "Downloads".to_owned()
+    }
+}
+
+/// Formats a download error message with sensitive URL/credential components redacted.
+pub fn format_download_failure_message(raw_message: &str) -> String {
+    let safe = redact_error_for_log(raw_message, false);
+    if safe.is_empty() {
+        "Failed".to_owned()
+    } else {
+        format!("Failed: {safe}")
+    }
+}
+
 impl DownloadsUi {
     fn downgrade(&self) -> DownloadsUiWeak {
         DownloadsUiWeak {
@@ -256,12 +279,22 @@ impl DownloadsUi {
 
     fn refresh_chrome(&self) {
         let entries = self.entries.borrow();
-        let has_active = entries
+        let total = entries.len();
+        let active = entries
             .iter()
-            .any(|entry| entry.status.get() == DownloadStatus::Active);
-        let has_finished = entries
+            .filter(|entry| entry.status.get() == DownloadStatus::Active)
+            .count();
+        let failed = entries
             .iter()
-            .any(|entry| entry.status.get() != DownloadStatus::Active);
+            .filter(|entry| entry.status.get() == DownloadStatus::Failed)
+            .count();
+        let has_active = active > 0;
+        let has_finished = total > active;
+
+        let label = format_downloads_button_label(active, failed, total);
+        self.button.set_tooltip_text(Some(&label));
+        self.button
+            .update_property(&[gtk4::accessible::Property::Label(&label)]);
 
         self.empty_label.set_visible(entries.is_empty());
         self.clear_btn.set_sensitive(has_finished);
@@ -390,6 +423,7 @@ fn build_downloads_chrome(
     button.add_css_class("flat");
     button.set_visible(false);
     button.set_tooltip_text(Some("Downloads"));
+    button.update_property(&[gtk4::accessible::Property::Label("Downloads")]);
 
     let popover = gtk4::Popover::new();
     popover.add_css_class("cavatina-downloads-popover");
@@ -463,6 +497,14 @@ fn build_downloads_chrome(
             });
         }
         ui.refresh_chrome();
+    });
+
+    // Re-hide the Downloads toolbar icon when an empty popover opened from the menu closes.
+    let ui_for_closed = ui.downgrade();
+    ui.popover.connect_closed(move |_| {
+        if let Some(ui) = ui_for_closed.upgrade() {
+            ui.refresh_chrome();
+        }
     });
 
     (button, ui)
@@ -743,11 +785,13 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
     let cancel_btn = gtk4::Button::from_icon_name("process-stop-symbolic");
     cancel_btn.add_css_class("flat");
     cancel_btn.set_tooltip_text(Some("Cancel download"));
+    cancel_btn.update_property(&[gtk4::accessible::Property::Label("Cancel download")]);
     cancel_btn.set_valign(gtk4::Align::Center);
 
     let open_btn = gtk4::Button::from_icon_name("folder-open-symbolic");
     open_btn.add_css_class("flat");
     open_btn.set_tooltip_text(Some("Open containing folder"));
+    open_btn.update_property(&[gtk4::accessible::Property::Label("Open containing folder")]);
     open_btn.set_valign(gtk4::Align::Center);
     open_btn.set_visible(false);
 
@@ -777,7 +821,7 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
     });
     ui.refresh_chrome();
 
-    if ui.button.is_mapped() {
+    if ui.button.is_mapped() && ui.parent_weak.upgrade().is_some_and(|w| w.is_active()) {
         ui.popover.popup();
     }
 
@@ -851,7 +895,8 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
         } else {
             status_for_fail.set(DownloadStatus::Failed);
             if let Some(lbl) = status_label_weak.upgrade() {
-                lbl.set_text(&format!("Failed: {}", err.message()));
+                lbl.add_css_class("error");
+                lbl.set_text(&format_download_failure_message(err.message()));
             }
         }
         remove_cancel_button(&top_row_weak, &cancel_weak);
@@ -928,6 +973,32 @@ mod tests {
         );
         // 4. When no live normal windows remain, return None (download gets cancelled).
         assert_eq!(select_download_target_window(Some(1), Some(2), &[]), None);
+    }
+
+    #[test]
+    fn format_downloads_button_label_tracks_active_failed_and_total_counts() {
+        assert_eq!(format_downloads_button_label(0, 0, 0), "Downloads");
+        assert_eq!(
+            format_downloads_button_label(2, 1, 5),
+            "Downloads (2 active)"
+        );
+        assert_eq!(
+            format_downloads_button_label(0, 1, 3),
+            "Downloads (1 failed)"
+        );
+        assert_eq!(format_downloads_button_label(0, 0, 4), "Downloads (4)");
+    }
+
+    #[test]
+    fn format_download_failure_message_redacts_sensitive_urls() {
+        let msg = format_download_failure_message(
+            "failed GET https://alice:secret@files.example.com/private.zip?token=abc",
+        );
+        assert!(msg.starts_with("Failed: "));
+        assert!(!msg.contains("alice"));
+        assert!(!msg.contains("secret"));
+        assert!(!msg.contains("token=abc"));
+        assert_eq!(format_download_failure_message(""), "Failed");
     }
 
     #[test]

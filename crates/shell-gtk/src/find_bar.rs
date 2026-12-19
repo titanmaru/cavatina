@@ -38,6 +38,7 @@ impl FindBar {
             .width_chars(28)
             .placeholder_text("Find in page…")
             .build();
+        entry.update_property(&[gtk4::accessible::Property::Label("Find in page")]);
 
         let match_label = gtk4::Label::builder().width_chars(10).build();
         match_label.add_css_class("dim-label");
@@ -45,14 +46,17 @@ impl FindBar {
         let prev_btn = gtk4::Button::from_icon_name("go-up-symbolic");
         prev_btn.add_css_class("flat");
         prev_btn.set_tooltip_text(Some("Previous match (Shift+Enter)"));
+        prev_btn.update_property(&[gtk4::accessible::Property::Label("Previous match")]);
 
         let next_btn = gtk4::Button::from_icon_name("go-down-symbolic");
         next_btn.add_css_class("flat");
         next_btn.set_tooltip_text(Some("Next match (Enter)"));
+        next_btn.update_property(&[gtk4::accessible::Property::Label("Next match")]);
 
         let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
         close_btn.add_css_class("flat");
         close_btn.set_tooltip_text(Some("Close (Esc)"));
+        close_btn.update_property(&[gtk4::accessible::Property::Label("Close find bar")]);
 
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         row.append(&entry);

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::adblock_ui::{AdblockManager, extract_adblock_host};
+use crate::adblock_ui::{AdblockManager, extract_adblock_host, format_shield_status};
 use crate::bookmarks_ui::BookmarkButton;
 use crate::downloads::{DownloadsManager, NormalDownloadRouter};
 use crate::find_bar::FindBar;
@@ -68,6 +68,7 @@ impl WindowUrlOpener {
     }
 }
 type NavCallbackSlot = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
+type CloseCallbackSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 enum WindowStartup {
     Fresh,
     InitialUrls(Vec<String>),
@@ -280,6 +281,20 @@ fn build_window_with_startup(
         .default_width(initial_width)
         .default_height(initial_height)
         .build();
+    if is_private {
+        window.add_css_class("cavatina-private-window");
+    }
+
+    let style_manager = adw::StyleManager::default();
+    sync_high_contrast_class(&window, style_manager.is_high_contrast());
+    let high_contrast_handler_id = {
+        let window_weak = window.downgrade();
+        style_manager.connect_high_contrast_notify(move |sm| {
+            if let Some(win) = window_weak.upgrade() {
+                sync_high_contrast_class(&win, sm.is_high_contrast());
+            }
+        })
+    };
 
     let tab_view = adw::TabView::new();
     let header_bar = adw::HeaderBar::new();
@@ -287,16 +302,19 @@ fn build_window_with_startup(
     let back_btn = gtk4::Button::from_icon_name("go-previous-symbolic");
     back_btn.add_css_class("flat");
     back_btn.set_tooltip_text(Some("Back (Alt+Left)"));
+    back_btn.update_property(&[gtk4::accessible::Property::Label("Back")]);
     back_btn.set_sensitive(false);
 
     let forward_btn = gtk4::Button::from_icon_name("go-next-symbolic");
     forward_btn.add_css_class("flat");
     forward_btn.set_tooltip_text(Some("Forward (Alt+Right)"));
+    forward_btn.update_property(&[gtk4::accessible::Property::Label("Forward")]);
     forward_btn.set_sensitive(false);
 
     let reload_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
     reload_btn.add_css_class("flat");
     reload_btn.set_tooltip_text(Some("Reload (Ctrl+R)"));
+    reload_btn.update_property(&[gtk4::accessible::Property::Label("Reload")]);
 
     header_bar.pack_start(&back_btn);
     header_bar.pack_start(&forward_btn);
@@ -308,6 +326,7 @@ fn build_window_with_startup(
         badge.set_tooltip_text(Some(
             "Private window — ephemeral session, no history or session restore saved",
         ));
+        badge.update_property(&[gtk4::accessible::Property::Label("Private browsing window")]);
         header_bar.pack_start(&badge);
     }
 
@@ -316,6 +335,7 @@ fn build_window_with_startup(
         .placeholder_text("Search, URL, or Ctrl+K quick switcher")
         .build();
     omnibox.add_css_class("cavatina-omnibox");
+    omnibox.update_property(&[gtk4::accessible::Property::Label("Address and search bar")]);
 
     let adblock = session_coord.get_or_init_adblock(&config.borrow());
     let hover_pill = HoverUrlPill::new();
@@ -419,15 +439,20 @@ fn build_window_with_startup(
     let tab_button = adw::TabButton::new();
     tab_button.set_view(Some(&tab_view));
     tab_button.set_tooltip_text(Some("Tab Overview (Ctrl+Shift+O)"));
+    tab_button
+        .upcast_ref::<gtk4::Widget>()
+        .update_property(&[gtk4::accessible::Property::Label("Tab Overview")]);
 
     let app_menu_btn = gtk4::MenuButton::new();
     app_menu_btn.set_icon_name("open-menu-symbolic");
     app_menu_btn.add_css_class("flat");
     app_menu_btn.set_tooltip_text(Some("Browser Menu"));
+    app_menu_btn.update_property(&[gtk4::accessible::Property::Label("Browser Menu")]);
 
     let new_tab_btn = gtk4::Button::from_icon_name("tab-new-symbolic");
     new_tab_btn.add_css_class("flat");
     new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
+    new_tab_btn.update_property(&[gtk4::accessible::Property::Label("New Tab")]);
 
     // Calm top-right chrome: Shield, transient Downloads (hidden when empty), Tab Overview, and Menu.
     header_bar.pack_end(&app_menu_btn);
@@ -476,10 +501,11 @@ fn build_window_with_startup(
 
     type PanelOpenCallback = Rc<dyn Fn(String)>;
     let panel_open_callback: Rc<RefCell<Option<PanelOpenCallback>>> = Rc::new(RefCell::new(None));
+    let panel_close_callback: CloseCallbackSlot = Rc::new(RefCell::new(None));
     let ac_nav_callback: Rc<RefCell<Option<PanelOpenCallback>>> = Rc::new(RefCell::new(None));
     let side_panel = {
         let open_cb = Rc::clone(&panel_open_callback);
-        let split_weak = split_view.downgrade();
+        let close_cb = Rc::clone(&panel_close_callback);
         SidePanel::new(
             Rc::clone(&storage),
             is_private,
@@ -489,8 +515,8 @@ fn build_window_with_startup(
                 }
             }),
             Rc::new(move || {
-                if let Some(sv) = split_weak.upgrade() {
-                    sv.set_show_sidebar(false);
+                if let Some(cb) = close_cb.borrow().as_ref() {
+                    cb();
                 }
             }),
             Rc::clone(&clear_history_cb),
@@ -574,6 +600,17 @@ fn build_window_with_startup(
             {
                 navigate_active_tab(&state, &ui, &url);
                 ui.split_view.set_show_sidebar(false);
+                focus_active_content(&state, &ui);
+            }
+        }));
+    }
+
+    {
+        let weak = WindowWeak::new(&state, &ui);
+        *panel_close_callback.borrow_mut() = Some(Rc::new(move || {
+            if let Some((state, ui)) = weak.upgrade() {
+                ui.split_view.set_show_sidebar(false);
+                focus_active_content(&state, &ui);
             }
         }));
     }
@@ -604,7 +641,9 @@ fn build_window_with_startup(
         downloads,
         hibernation_timer_id,
         key_controller,
+        high_contrast_handler_id,
         panel_open_callback,
+        panel_close_callback,
         ac_nav_callback,
     );
     sync_shield_button_for_uri(&ui, None);
@@ -699,32 +738,32 @@ fn sync_webview_adblock_for_uri(ui: &UiRefs, webview: &webkit6::WebView, uri: Op
         .sync_ucm_for_uri(&ucm, uri, force_paused, ui.is_private);
 }
 
+fn sync_high_contrast_class(window: &adw::ApplicationWindow, high_contrast: bool) {
+    if high_contrast {
+        window.add_css_class("cavatina-high-contrast");
+    } else {
+        window.remove_css_class("cavatina-high-contrast");
+    }
+}
+
 fn sync_shield_button_for_uri(ui: &UiRefs, uri: Option<&str>) {
-    let global_on = ui.adblock.is_enabled();
+    let status = ui.adblock.status();
     let host = uri.and_then(extract_adblock_host);
     let site_paused = host
         .as_deref()
         .is_some_and(|h| is_host_paused_for_window(ui, h));
+    let (tooltip, _) = format_shield_status(status, host.as_deref(), site_paused, ui.is_private);
 
-    if global_on && !site_paused {
+    if status.enabled && !site_paused {
         ui.shield_btn.add_css_class("cavatina-shield-active");
         ui.shield_btn.set_icon_name("security-high-symbolic");
-        ui.shield_btn
-            .set_tooltip_text(Some("Ad & Tracker Blocker: On"));
-    } else if !global_on {
-        ui.shield_btn.remove_css_class("cavatina-shield-active");
-        ui.shield_btn.set_icon_name("security-low-symbolic");
-        ui.shield_btn
-            .set_tooltip_text(Some("Ad & Tracker Blocker: Off"));
     } else {
         ui.shield_btn.remove_css_class("cavatina-shield-active");
         ui.shield_btn.set_icon_name("security-low-symbolic");
-        let tip = match host {
-            Some(h) => format!("Ad & Tracker Blocker: Paused on {h}"),
-            None => "Ad & Tracker Blocker: Paused".to_owned(),
-        };
-        ui.shield_btn.set_tooltip_text(Some(&tip));
     }
+    ui.shield_btn.set_tooltip_text(Some(&tooltip));
+    ui.shield_btn
+        .update_property(&[gtk4::accessible::Property::Label(&tooltip)]);
 }
 
 fn active_tab_uri(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) -> Option<String> {
@@ -744,9 +783,19 @@ fn sync_nav_buttons(view: &webkit6::WebView, ui: &UiRefs) {
     if view.is_loading() {
         ui.reload_btn.set_icon_name("process-stop-symbolic");
         ui.reload_btn.set_tooltip_text(Some("Stop loading"));
+        ui.reload_btn
+            .update_property(&[gtk4::accessible::Property::Label("Stop loading")]);
     } else {
         ui.reload_btn.set_icon_name("view-refresh-symbolic");
         ui.reload_btn.set_tooltip_text(Some("Reload (Ctrl+R)"));
+        ui.reload_btn
+            .update_property(&[gtk4::accessible::Property::Label("Reload")]);
+    }
+}
+
+fn focus_active_content(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+    if let Some(view) = active_webview(state, ui) {
+        view.grab_focus();
     }
 }
 

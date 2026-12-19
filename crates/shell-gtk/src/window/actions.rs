@@ -6,7 +6,7 @@ use super::tabs::{
 use super::webview::{adjust_active_zoom, is_allowed_web_navigation_uri};
 use super::*;
 
-pub(super) fn toggle_side_panel(ui: &UiRefs) {
+pub(super) fn toggle_side_panel(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     let next = !ui.split_view.shows_sidebar();
     if next {
         ui.side_panel.refresh();
@@ -14,6 +14,8 @@ pub(super) fn toggle_side_panel(ui: &UiRefs) {
     ui.split_view.set_show_sidebar(next);
     if next {
         ui.side_panel.focus_search();
+    } else {
+        focus_active_content(state, ui);
     }
 }
 pub(super) fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) {
@@ -71,8 +73,28 @@ pub(super) fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
         }
 
         let current_uri = active_tab_uri(&state, &ui);
+        let status_host = current_uri.as_deref().and_then(extract_adblock_host);
+        let status_site_paused = status_host
+            .as_deref()
+            .is_some_and(|h| is_host_paused_for_window(&ui, h));
+        let (_, status_caption) = format_shield_status(
+            ui.adblock.status(),
+            status_host.as_deref(),
+            status_site_paused,
+            ui.is_private,
+        );
+        let status_label = gtk4::Label::builder()
+            .label(&status_caption)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .max_width_chars(34)
+            .build();
+        status_label.add_css_class("dim-label");
+        status_label.add_css_class("caption");
+        container.append(&status_label);
+
         if ui.adblock.is_enabled()
-            && let Some(host) = current_uri.as_deref().and_then(extract_adblock_host)
+            && let Some(host) = status_host
         {
             container.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
@@ -375,8 +397,8 @@ pub(super) fn wire_app_menu(
             Some("F4"),
             &popover,
             move || {
-                if let Some(ui) = weak.ui() {
-                    toggle_side_panel(&ui);
+                if let Some((state, ui)) = weak.upgrade() {
+                    toggle_side_panel(&state, &ui);
                 }
             },
         ));
@@ -540,11 +562,29 @@ fn copyable_page_url(uri: &str) -> Option<&str> {
     }
 }
 
+fn format_hibernation_toast(count: usize) -> String {
+    match count {
+        0 => "No idle background tabs to hibernate".to_owned(),
+        1 => "Hibernated 1 background tab".to_owned(),
+        n => format!("Hibernated {n} background tabs"),
+    }
+}
+
 pub(super) fn copy_active_url(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     let Some(uri) = active_tab_uri(state, ui) else {
+        let toast = adw::Toast::builder()
+            .title("No web URL to copy")
+            .timeout(2)
+            .build();
+        ui.toast_overlay.add_toast(toast);
         return;
     };
     let Some(clean) = copyable_page_url(&uri) else {
+        let toast = adw::Toast::builder()
+            .title("No web URL to copy")
+            .timeout(2)
+            .build();
+        ui.toast_overlay.add_toast(toast);
         return;
     };
     let Some(win) = ui.window.upgrade() else {
@@ -574,18 +614,18 @@ pub(super) fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
             .collect()
     };
 
-    let weak = WindowWeak::new(state, ui);
-
     let Some(win) = ui.window.upgrade() else {
         return;
     };
+    let weak_action = WindowWeak::new(state, ui);
+    let weak_dismiss = WindowWeak::new(state, ui);
     show_quick_switcher(
         &win,
         open_tabs,
         &ui.storage,
         ui.is_private,
         Rc::new(move |action| {
-            let Some((state_for_action, ui_for_action)) = weak.upgrade() else {
+            let Some((state_for_action, ui_for_action)) = weak_action.upgrade() else {
                 return;
             };
             match action {
@@ -596,6 +636,7 @@ pub(super) fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
                     };
                     if let Some(page) = target_page {
                         ui_for_action.tab_view.set_selected_page(&page);
+                        focus_active_content(&state_for_action, &ui_for_action);
                     }
                 }
                 QuickAction::Navigate(url) => {
@@ -613,15 +654,32 @@ pub(super) fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
                     reopen_last_session(&state_for_action, &ui_for_action);
                 }
                 QuickAction::ToggleAdblock => {
-                    let _ = ui_for_action.adblock.toggle();
+                    let enabled = ui_for_action.adblock.toggle();
                     let uri = active_tab_uri(&state_for_action, &ui_for_action);
                     sync_shield_button_for_uri(&ui_for_action, uri.as_deref());
+                    let msg = if enabled {
+                        "Ad & Tracker Blocker enabled"
+                    } else {
+                        "Ad & Tracker Blocker disabled"
+                    };
+                    let toast = adw::Toast::builder().title(msg).timeout(2).build();
+                    ui_for_action.toast_overlay.add_toast(toast);
                 }
                 QuickAction::RefreshFilters => {
                     ui_for_action.adblock.refresh_remote_lists();
+                    let toast = adw::Toast::builder()
+                        .title("Refreshing adblock filter lists…")
+                        .timeout(2)
+                        .build();
+                    ui_for_action.toast_overlay.add_toast(toast);
                 }
                 QuickAction::HibernateBackgroundTabs => {
-                    hibernate_tabs(&state_for_action, &ui_for_action, 0);
+                    let count = hibernate_tabs(&state_for_action, &ui_for_action, 0);
+                    let toast = adw::Toast::builder()
+                        .title(format_hibernation_toast(count))
+                        .timeout(2)
+                        .build();
+                    ui_for_action.toast_overlay.add_toast(toast);
                 }
                 QuickAction::PrintPage => {
                     print_active_tab(&state_for_action, &ui_for_action);
@@ -641,6 +699,11 @@ pub(super) fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
                         .overview
                         .set_open(!ui_for_action.overview.is_open());
                 }
+            }
+        }),
+        Rc::new(move || {
+            if let Some((state, ui)) = weak_dismiss.upgrade() {
+                focus_active_content(&state, &ui);
             }
         }),
     );
@@ -700,7 +763,7 @@ pub(super) fn wire_shortcuts(
                 gtk4::gdk::Key::Tab | gtk4::gdk::Key::KP_Tab | gtk4::gdk::Key::Page_Down
             )
         {
-            switch_tab_by_target(&ui, TabSwitchTarget::Next);
+            switch_tab_by_target(&state, &ui, TabSwitchTarget::Next);
             return gtk4::glib::Propagation::Stop;
         }
 
@@ -711,7 +774,7 @@ pub(super) fn wire_shortcuts(
             ))
             || (ctrl_only && key == gtk4::gdk::Key::Page_Up)
         {
-            switch_tab_by_target(&ui, TabSwitchTarget::Previous);
+            switch_tab_by_target(&state, &ui, TabSwitchTarget::Previous);
             return gtk4::glib::Propagation::Stop;
         }
 
@@ -729,7 +792,7 @@ pub(super) fn wire_shortcuts(
                 _ => None,
             };
             if let Some(target) = tab_target {
-                switch_tab_by_target(&ui, target);
+                switch_tab_by_target(&state, &ui, target);
                 return gtk4::glib::Propagation::Stop;
             }
         }
@@ -750,7 +813,7 @@ pub(super) fn wire_shortcuts(
         }
 
         if relevant.is_empty() && key == gtk4::gdk::Key::F4 {
-            toggle_side_panel(&ui);
+            toggle_side_panel(&state, &ui);
             return gtk4::glib::Propagation::Stop;
         }
 
@@ -824,6 +887,18 @@ pub(super) fn wire_shortcuts(
             }
             if ui.split_view.shows_sidebar() {
                 ui.split_view.set_show_sidebar(false);
+                focus_active_content(&state, &ui);
+                return gtk4::glib::Propagation::Stop;
+            }
+            if ui.omnibox.has_focus() {
+                if ui.omnibox_ac.is_open() {
+                    ui.omnibox_ac.dismiss();
+                } else {
+                    if let Some(uri) = active_tab_uri(&state, &ui) {
+                        sync_omnibox_for_uri(&ui, &uri);
+                    }
+                    focus_active_content(&state, &ui);
+                }
                 return gtk4::glib::Propagation::Stop;
             }
         }
@@ -887,5 +962,15 @@ mod tests {
         assert_eq!(copyable_page_url("cavatina://speeddial"), None);
         assert_eq!(copyable_page_url("about:blank"), None);
         assert_eq!(copyable_page_url(""), None);
+    }
+
+    #[test]
+    fn format_hibernation_toast_handles_zero_one_and_many() {
+        assert_eq!(
+            format_hibernation_toast(0),
+            "No idle background tabs to hibernate"
+        );
+        assert_eq!(format_hibernation_toast(1), "Hibernated 1 background tab");
+        assert_eq!(format_hibernation_toast(4), "Hibernated 4 background tabs");
     }
 }

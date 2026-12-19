@@ -95,6 +95,7 @@ impl BookmarkButton {
         button.set_margin_end(4);
         button.set_visible(false);
         button.set_tooltip_text(Some("Bookmark this page (Ctrl+D)"));
+        button.update_property(&[gtk4::accessible::Property::Label("Bookmark this page")]);
 
         let popover = gtk4::Popover::new();
         popover.set_width_request(290);
@@ -286,15 +287,33 @@ impl BookmarkButton {
             Ok(Some(_)) => {
                 self.inner.button.set_icon_name(ICON_STARRED);
                 self.inner.button.add_css_class(CSS_STAR_ACTIVE);
+                self.inner
+                    .button
+                    .set_tooltip_text(Some("Edit bookmark (Ctrl+D)"));
+                self.inner
+                    .button
+                    .update_property(&[gtk4::accessible::Property::Label("Edit bookmark")]);
             }
             Ok(None) => {
                 self.inner.button.set_icon_name(ICON_NON_STARRED);
                 self.inner.button.remove_css_class(CSS_STAR_ACTIVE);
+                self.inner
+                    .button
+                    .set_tooltip_text(Some("Bookmark this page (Ctrl+D)"));
+                self.inner
+                    .button
+                    .update_property(&[gtk4::accessible::Property::Label("Bookmark this page")]);
             }
             Err(err) => {
                 tracing::warn!(%err, "failed to check bookmark status for URL");
                 self.inner.button.set_icon_name(ICON_NON_STARRED);
                 self.inner.button.remove_css_class(CSS_STAR_ACTIVE);
+                self.inner
+                    .button
+                    .set_tooltip_text(Some("Bookmark this page (Ctrl+D)"));
+                self.inner
+                    .button
+                    .update_property(&[gtk4::accessible::Property::Label("Bookmark this page")]);
             }
         }
     }

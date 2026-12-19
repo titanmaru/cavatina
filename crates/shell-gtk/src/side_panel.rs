@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use browser_core::{Bookmark, HistoryEntry, Storage};
+use browser_core::{Bookmark, HistoryEntry, Storage, redact_error_for_log};
 use gtk4::prelude::*;
 
 const HISTORY_PRELOAD_LIMIT: usize = 200;
@@ -139,6 +139,7 @@ impl SidePanel {
         let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
         close_btn.add_css_class("flat");
         close_btn.set_tooltip_text(Some("Close Side Panel (F4)"));
+        close_btn.update_property(&[gtk4::accessible::Property::Label("Close Side Panel")]);
 
         header.append(&bookmarks_btn);
         header.append(&history_btn);
@@ -148,6 +149,9 @@ impl SidePanel {
         let search_entry = gtk4::SearchEntry::builder()
             .placeholder_text("Filter…")
             .build();
+        search_entry.update_property(&[gtk4::accessible::Property::Label(
+            "Filter bookmarks and history",
+        )]);
         search_entry.set_margin_top(0);
         search_entry.set_margin_end(12);
         search_entry.set_margin_bottom(8);
@@ -215,10 +219,23 @@ impl SidePanel {
             if inner.is_private {
                 return;
             }
-            if let Err(err) = (inner.on_clear_history)() {
-                tracing::warn!(%err, "failed to clear history from side panel");
-            }
-            Self { inner }.refresh();
+            let weak_confirm = Rc::downgrade(&inner);
+            crate::prefs_ui::confirm_destructive_action(
+                &inner.root,
+                "Clear all browsing history?",
+                "This removes all saved visit history and session snapshots. Open tabs stay open.",
+                "Clear History",
+                move || {
+                    let Some(inner) = weak_confirm.upgrade() else {
+                        return;
+                    };
+                    if let Err(err) = (inner.on_clear_history)() {
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(err = %safe_err, "failed to clear history from side panel");
+                    }
+                    Self { inner }.refresh();
+                },
+            );
         });
 
         let weak = Rc::downgrade(&inner);

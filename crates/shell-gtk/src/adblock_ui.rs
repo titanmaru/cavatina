@@ -81,6 +81,72 @@ pub fn should_apply_adblock_filters(
     global_enabled && !force_paused && (ignore_global_allowlist || !host_in_global_allowlist)
 }
 
+/// Snapshot of global adblock runtime state for accurate chrome indicators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdblockStatus {
+    pub enabled: bool,
+    pub active_shards: usize,
+    pub busy: bool,
+}
+
+/// Formats `(tooltip_and_a11y_label, popover_caption)` for the shield button and popover.
+pub fn format_shield_status(
+    status: AdblockStatus,
+    host: Option<&str>,
+    site_paused: bool,
+    is_private: bool,
+) -> (String, String) {
+    if !status.enabled {
+        return (
+            "Ad & Tracker Blocker: Off".to_owned(),
+            "Protection is turned off".to_owned(),
+        );
+    }
+
+    if site_paused {
+        let scope = if is_private {
+            " (this Private window)"
+        } else {
+            ""
+        };
+        return match host {
+            Some(h) => (
+                format!("Ad & Tracker Blocker: Paused on {h}"),
+                format!("Paused on {h}{scope}"),
+            ),
+            None => (
+                "Ad & Tracker Blocker: Paused".to_owned(),
+                format!("Paused{scope}"),
+            ),
+        };
+    }
+
+    let list_noun = if status.active_shards == 1 {
+        "filter list"
+    } else {
+        "filter lists"
+    };
+
+    match (status.busy, status.active_shards) {
+        (true, 0) => (
+            "Ad & Tracker Blocker: Loading filters…".to_owned(),
+            "Compiling filter lists…".to_owned(),
+        ),
+        (true, n) => (
+            "Ad & Tracker Blocker: On (updating…)".to_owned(),
+            format!("Active ({n} {list_noun}) · Updating…"),
+        ),
+        (false, 0) => (
+            "Ad & Tracker Blocker: On (no filters loaded)".to_owned(),
+            "Filter lists unavailable".to_owned(),
+        ),
+        (false, n) => (
+            "Ad & Tracker Blocker: On".to_owned(),
+            format!("Active ({n} {list_noun})"),
+        ),
+    }
+}
+
 struct AdblockState<F> {
     enabled: bool,
     paused_hosts: HashSet<String>,
@@ -509,6 +575,16 @@ impl AdblockManager {
     /// Returns whether adblocking is globally enabled.
     pub fn is_enabled(&self) -> bool {
         self.pipeline.state.borrow().enabled
+    }
+
+    /// Returns a snapshot of global adblock enablement, loaded shard count, and refresh activity.
+    pub fn status(&self) -> AdblockStatus {
+        let st = self.pipeline.state.borrow();
+        AdblockStatus {
+            enabled: st.enabled,
+            active_shards: st.active_shard_count,
+            busy: st.writer_busy,
+        }
     }
 
     /// Returns whether adblocking is paused for `host` in the persistent allowlist.
@@ -1145,5 +1221,86 @@ mod tests {
         assert!(!should_apply_adblock_filters(true, true, true, false));
         // Global disabled -> always off.
         assert!(!should_apply_adblock_filters(false, false, true, false));
+    }
+
+    #[test]
+    fn format_shield_status_covers_enabled_updating_paused_private_off_and_empty() {
+        let (tip, cap) = format_shield_status(
+            AdblockStatus {
+                enabled: false,
+                active_shards: 4,
+                busy: false,
+            },
+            Some("example.com"),
+            false,
+            false,
+        );
+        assert_eq!(tip, "Ad & Tracker Blocker: Off");
+        assert_eq!(cap, "Protection is turned off");
+
+        let (tip, cap) = format_shield_status(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 4,
+                busy: false,
+            },
+            Some("example.com"),
+            true,
+            true,
+        );
+        assert_eq!(tip, "Ad & Tracker Blocker: Paused on example.com");
+        assert_eq!(cap, "Paused on example.com (this Private window)");
+
+        let (tip, cap) = format_shield_status(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 0,
+                busy: true,
+            },
+            None,
+            false,
+            false,
+        );
+        assert_eq!(tip, "Ad & Tracker Blocker: Loading filters…");
+        assert_eq!(cap, "Compiling filter lists…");
+
+        let (tip, cap) = format_shield_status(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 2,
+                busy: true,
+            },
+            None,
+            false,
+            false,
+        );
+        assert_eq!(tip, "Ad & Tracker Blocker: On (updating…)");
+        assert_eq!(cap, "Active (2 filter lists) · Updating…");
+
+        let (tip, cap) = format_shield_status(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 0,
+                busy: false,
+            },
+            None,
+            false,
+            false,
+        );
+        assert_eq!(tip, "Ad & Tracker Blocker: On (no filters loaded)");
+        assert_eq!(cap, "Filter lists unavailable");
+
+        let (tip, cap) = format_shield_status(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 1,
+                busy: false,
+            },
+            None,
+            false,
+            false,
+        );
+        assert_eq!(tip, "Ad & Tracker Blocker: On");
+        assert_eq!(cap, "Active (1 filter list)");
     }
 }

@@ -572,7 +572,11 @@ fn resolve_tab_switch_index(
     }
 }
 
-pub(super) fn switch_tab_by_target(ui: &UiRefs, target: TabSwitchTarget) {
+pub(super) fn switch_tab_by_target(
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &UiRefs,
+    target: TabSwitchTarget,
+) {
     let Ok(total) = usize::try_from(ui.tab_view.n_pages()) else {
         return;
     };
@@ -586,6 +590,9 @@ pub(super) fn switch_tab_by_target(ui: &UiRefs, target: TabSwitchTarget) {
     {
         let page = ui.tab_view.nth_page(pos);
         ui.tab_view.set_selected_page(&page);
+        if !ui.find_bar.is_open() {
+            focus_active_content(state, ui);
+        }
     }
 }
 pub(super) fn open_new_tab(
