@@ -1,8 +1,10 @@
 name: CI
 
-# Manual-only while repository is private to avoid consuming GitHub Actions
-# minutes automatically on every push/PR. Re-enable `pull_request` once public.
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:

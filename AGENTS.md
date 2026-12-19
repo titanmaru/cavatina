@@ -31,6 +31,7 @@ Cavatina is a fast, minimal, Opera/Netscape-restomod web browser written in Rust
   - `webauthn.rs` + `webauthn_shim.js`: Per-WebView 256-bit `BRIDGE_TOKEN` top-frame JS bridge and native `AdwDialog` QR modal.
   - `adblock_ui.rs`, `bookmarks_ui.rs`, `downloads.rs`, `find_bar.rs`, `hover_pill.rs`, `permissions.rs`, `prefs_ui.rs`, `quick_switcher.rs`, `side_panel.rs`, `tab_crash.rs`, `tls_error.rs`, `speeddial.html`, `style.css`.
 - **`vendor/webauthn-authenticator-rs`** — Minimally patched MPL-2.0 copy of `webauthn-authenticator-rs` v0.6.3 (CTAP2 key `0x04` `userHandle`). Document any change in `vendor/webauthn-authenticator-rs/PATCHES.md`.
+- **`docs/wiki/`** — Source-of-truth pages for the GitHub Wiki (`Home.md`, `_Sidebar.md`, `Architecture.md`, `Passkeys-caBLEv2.md`, `Security-and-Privacy.md`, `Configuration-and-Keyboard-Workflow.md`, `FAQ-and-Comparisons.md`).
 
 ## Non-Negotiable Engineering & Security Standards
 - **Rust edition 2024 & workspace lints**:
