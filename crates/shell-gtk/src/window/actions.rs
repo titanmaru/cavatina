@@ -31,6 +31,15 @@ pub(super) fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
     popover.set_child(Some(&container));
     ui.shield_btn.set_popover(Some(&popover));
 
+    {
+        let weak = WindowWeak::new(state, ui);
+        popover.connect_closed(move |_| {
+            if let Some(ui) = weak.ui() {
+                *ui.shield_status_label.borrow_mut() = None;
+            }
+        });
+    }
+
     let weak = WindowWeak::new(state, ui);
     popover.connect_show(move |pop| {
         let Some((state, ui)) = weak.upgrade() else {
@@ -91,6 +100,7 @@ pub(super) fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
             .build();
         status_label.add_css_class("dim-label");
         status_label.add_css_class("caption");
+        *ui.shield_status_label.borrow_mut() = Some(status_label.downgrade());
         container.append(&status_label);
 
         if ui.adblock.is_enabled()

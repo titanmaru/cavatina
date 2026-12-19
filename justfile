@@ -16,8 +16,8 @@ check:
 # Run Rust dependency, license, advisory, and unused-dependency checks
 check-hygiene:
     @for tool in cargo-audit cargo-deny cargo-machete; do \
-        if ! command -v "$$tool" >/dev/null 2>&1; then \
-            echo "missing $$tool — install with: mise use -g cargo-audit cargo-deny cargo:cargo-machete"; \
+        if ! command -v "$tool" >/dev/null 2>&1; then \
+            echo "missing $tool — install with: mise use -g cargo-audit cargo-deny cargo:cargo-machete"; \
             exit 1; \
         fi; \
     done
@@ -28,7 +28,17 @@ check-hygiene:
 # Inspect installed WebKitGTK/GTK4/libadwaita versions and pending Ubuntu security updates
 check-webkit-security:
     pkg-config --modversion gtk4 libadwaita-1 webkitgtk-6.0
-    @apt list --upgradable 2>/dev/null | grep -E 'webkit|gtk-4|libadwaita' || echo "No pending webkit/gtk4/libadwaita apt upgrades."
+    @if ! output="$(apt list --upgradable 2>&1)"; then \
+        echo "Failed to query apt upgradable packages:" >&2; \
+        printf '%s\n' "$output" >&2; \
+        exit 1; \
+    fi; \
+    matches="$(printf '%s\n' "$output" | grep -E 'webkit|gtk-4|libadwaita' || true)"; \
+    if [ -n "$matches" ]; then \
+        printf '%s\n' "$matches"; \
+    else \
+        echo "No pending webkit/gtk4/libadwaita apt upgrades."; \
+    fi
     @echo "Ubuntu USN feed: https://ubuntu.com/security/notices?package=webkit2gtk"
 
 # Run the browser (optimized release build for snappy UI; defaults GSK_RENDERER=gl for Mesa/Wayland stability)

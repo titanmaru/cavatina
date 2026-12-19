@@ -12,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::adblock_ui::{AdblockManager, extract_adblock_host, format_shield_status};
+use crate::adblock_ui::{
+    AdblockManager, extract_adblock_host, format_shield_status, shield_is_actively_blocking,
+};
 use crate::bookmarks_ui::BookmarkButton;
 use crate::downloads::{DownloadsManager, NormalDownloadRouter};
 use crate::find_bar::FindBar;
@@ -113,6 +115,7 @@ struct UiRefs {
     forward_btn: gtk4::Button,
     reload_btn: gtk4::Button,
     shield_btn: gtk4::MenuButton,
+    shield_status_label: RefCell<Option<gtk4::glib::WeakRef<gtk4::Label>>>,
     bookmark_btn: BookmarkButton,
     hover_pill: HoverUrlPill,
     find_bar: FindBar,
@@ -562,6 +565,7 @@ fn build_window_with_startup(
         forward_btn,
         reload_btn,
         shield_btn: shield_btn.clone(),
+        shield_status_label: RefCell::new(None),
         bookmark_btn,
         hover_pill,
         find_bar,
@@ -633,6 +637,15 @@ fn build_window_with_startup(
     wire_app_menu(&app_menu_btn, &downloads, &state, &ui);
     let key_controller = wire_shortcuts(&window, &state, &ui);
     let hibernation_timer_id = wire_hibernation_timer(&state, &ui);
+    let adblock_listener_id = {
+        let weak = WindowWeak::new(&state, &ui);
+        ui.adblock.subscribe_status(Rc::new(move || {
+            if let Some((state, ui)) = weak.upgrade() {
+                let uri = active_tab_uri(&state, &ui);
+                sync_shield_button_for_uri(&ui, uri.as_deref());
+            }
+        }))
+    };
     wire_window_lifecycle(
         &window,
         &state,
@@ -642,6 +655,7 @@ fn build_window_with_startup(
         hibernation_timer_id,
         key_controller,
         high_contrast_handler_id,
+        adblock_listener_id,
         panel_open_callback,
         panel_close_callback,
         ac_nav_callback,
@@ -752,9 +766,10 @@ fn sync_shield_button_for_uri(ui: &UiRefs, uri: Option<&str>) {
     let site_paused = host
         .as_deref()
         .is_some_and(|h| is_host_paused_for_window(ui, h));
-    let (tooltip, _) = format_shield_status(status, host.as_deref(), site_paused, ui.is_private);
+    let (tooltip, caption) =
+        format_shield_status(status, host.as_deref(), site_paused, ui.is_private);
 
-    if status.enabled && !site_paused {
+    if shield_is_actively_blocking(status, site_paused) {
         ui.shield_btn.add_css_class("cavatina-shield-active");
         ui.shield_btn.set_icon_name("security-high-symbolic");
     } else {
@@ -764,6 +779,14 @@ fn sync_shield_button_for_uri(ui: &UiRefs, uri: Option<&str>) {
     ui.shield_btn.set_tooltip_text(Some(&tooltip));
     ui.shield_btn
         .update_property(&[gtk4::accessible::Property::Label(&tooltip)]);
+    if let Some(lbl) = ui
+        .shield_status_label
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        lbl.set_text(&caption);
+    }
 }
 
 fn active_tab_uri(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) -> Option<String> {

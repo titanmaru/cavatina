@@ -89,6 +89,12 @@ pub struct AdblockStatus {
     pub busy: bool,
 }
 
+/// Returns `true` only when adblocking is enabled, not paused for the site,
+/// and at least one compiled filter shard is actively loaded.
+pub fn shield_is_actively_blocking(status: AdblockStatus, site_paused: bool) -> bool {
+    status.enabled && !site_paused && status.active_shards > 0
+}
+
 /// Formats `(tooltip_and_a11y_label, popover_caption)` for the shield button and popover.
 pub fn format_shield_status(
     status: AdblockStatus,
@@ -121,20 +127,20 @@ pub fn format_shield_status(
         };
     }
 
-    let list_noun = if status.active_shards == 1 {
-        "filter list"
+    let shard_noun = if status.active_shards == 1 {
+        "filter shard"
     } else {
-        "filter lists"
+        "filter shards"
     };
 
     match (status.busy, status.active_shards) {
         (true, 0) => (
             "Ad & Tracker Blocker: Loading filters…".to_owned(),
-            "Compiling filter lists…".to_owned(),
+            "Compiling filter shards…".to_owned(),
         ),
         (true, n) => (
             "Ad & Tracker Blocker: On (updating…)".to_owned(),
-            format!("Active ({n} {list_noun}) · Updating…"),
+            format!("Active ({n} {shard_noun}) · Updating…"),
         ),
         (false, 0) => (
             "Ad & Tracker Blocker: On (no filters loaded)".to_owned(),
@@ -142,7 +148,7 @@ pub fn format_shield_status(
         ),
         (false, n) => (
             "Ad & Tracker Blocker: On".to_owned(),
-            format!("Active ({n} {list_noun})"),
+            format!("Active ({n} {shard_noun})"),
         ),
     }
 }
@@ -156,9 +162,18 @@ struct AdblockState<F> {
     active_shard_count: usize,
     writer_busy: bool,
     pending_refresh: bool,
+    status_listeners: Vec<(u64, Rc<dyn Fn()>)>,
+    next_listener_id: u64,
 }
 
 impl<F> AdblockState<F> {
+    fn snapshot_listeners(&self) -> Vec<Rc<dyn Fn()>> {
+        self.status_listeners
+            .iter()
+            .map(|(_, cb)| Rc::clone(cb))
+            .collect()
+    }
+
     fn begin_startup_writer(&mut self, queue_refresh: bool) {
         self.writer_busy = true;
         self.pending_refresh |= queue_refresh;
@@ -214,6 +229,36 @@ impl<B: FilterStoreBackend> Clone for AdblockPipeline<B> {
 }
 
 impl<B: FilterStoreBackend> AdblockPipeline<B> {
+    fn subscribe_status(&self, cb: Rc<dyn Fn()>) -> u64 {
+        let mut st = self.state.borrow_mut();
+        let id = st.next_listener_id;
+        st.next_listener_id = st.next_listener_id.saturating_add(1).max(1);
+        st.status_listeners.push((id, cb));
+        id
+    }
+
+    fn unsubscribe_status(&self, id: u64) {
+        self.state
+            .borrow_mut()
+            .status_listeners
+            .retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    fn notify_status_listeners(&self) {
+        let listeners = self.state.borrow().snapshot_listeners();
+        for cb in listeners {
+            cb();
+        }
+    }
+
+    fn finish_writer_and_notify(&self) -> bool {
+        let run_next = self.state.borrow_mut().finish_writer_take_pending_refresh();
+        if !run_next {
+            self.notify_status_listeners();
+        }
+        run_next
+    }
+
     async fn load_precompiled_shards(&self, on_activated: impl FnOnce()) -> bool {
         let Some((gen_id, expected_count)) =
             read_webkit_generation_manifest(&self.webkit_store_dir)
@@ -241,6 +286,7 @@ impl<B: FilterStoreBackend> AdblockPipeline<B> {
             st.active_shard_count = count;
         }
         on_activated();
+        self.notify_status_listeners();
         tracing::info!(
             generation = gen_id,
             shards = count,
@@ -328,6 +374,7 @@ impl<B: FilterStoreBackend> AdblockPipeline<B> {
             st.active_shard_count = expected_count;
         }
         on_activated();
+        self.notify_status_listeners();
 
         if mark_refreshed && let Err(err) = touch_refresh_stamp(&self.filter_cache_dir) {
             let safe_err = redact_error_for_log(&err.to_string(), false);
@@ -398,6 +445,8 @@ impl AdblockManager {
             active_shard_count: 0,
             writer_busy: false,
             pending_refresh: false,
+            status_listeners: Vec::new(),
+            next_listener_id: 1,
         }));
 
         let manager = Self {
@@ -587,6 +636,18 @@ impl AdblockManager {
         }
     }
 
+    /// Registers a listener invoked whenever adblock status changes (load/refresh/toggle/pause).
+    ///
+    /// Returns an ID that must be passed to [`Self::unsubscribe_status`] on window destroy.
+    pub fn subscribe_status(&self, cb: Rc<dyn Fn()>) -> u64 {
+        self.pipeline.subscribe_status(cb)
+    }
+
+    /// Removes a previously registered status listener.
+    pub fn unsubscribe_status(&self, id: u64) {
+        self.pipeline.unsubscribe_status(id);
+    }
+
     /// Returns whether adblocking is paused for `host` in the persistent allowlist.
     pub fn is_host_paused(&self, host: &str) -> bool {
         let Some(norm) = normalize_adblock_host(host) else {
@@ -609,6 +670,7 @@ impl AdblockManager {
             }
         }
         self.apply_filters_to_all();
+        self.pipeline.notify_status_listeners();
     }
 
     /// Sets global adblock enabled state and immediately refreshes filters across all live tabs.
@@ -618,6 +680,7 @@ impl AdblockManager {
             st.enabled = enabled;
         }
         self.apply_filters_to_all();
+        self.pipeline.notify_status_listeners();
         tracing::info!(enabled, "updated global adblock content filters");
         enabled
     }
@@ -641,23 +704,16 @@ impl AdblockManager {
             tracing::debug!("queued adblock refresh behind active writer");
             return;
         }
+        self.pipeline.notify_status_listeners();
         self.run_remote_refresh_locked();
     }
 
     fn finish_writer_and_run_pending(&self) {
-        let run_next = self
-            .pipeline
-            .state
-            .borrow_mut()
-            .finish_writer_take_pending_refresh();
+        let run_next = self.pipeline.finish_writer_and_notify();
         if run_next && !self.list_urls.is_empty() {
             self.run_remote_refresh_locked();
         } else if run_next {
-            let _ = self
-                .pipeline
-                .state
-                .borrow_mut()
-                .finish_writer_take_pending_refresh();
+            let _ = self.pipeline.finish_writer_and_notify();
         }
     }
 
@@ -889,6 +945,8 @@ mod tests {
             active_shard_count: 2,
             writer_busy: false,
             pending_refresh: false,
+            status_listeners: Vec::new(),
+            next_listener_id: 1,
         };
         st.begin_startup_writer(false);
         assert!(st.writer_busy);
@@ -993,6 +1051,8 @@ mod tests {
             active_shard_count: 0,
             writer_busy: false,
             pending_refresh: false,
+            status_listeners: Vec::new(),
+            next_listener_id: 1,
         }))
     }
 
@@ -1262,7 +1322,15 @@ mod tests {
             false,
         );
         assert_eq!(tip, "Ad & Tracker Blocker: Loading filters…");
-        assert_eq!(cap, "Compiling filter lists…");
+        assert_eq!(cap, "Compiling filter shards…");
+        assert!(!shield_is_actively_blocking(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 0,
+                busy: true,
+            },
+            false,
+        ));
 
         let (tip, cap) = format_shield_status(
             AdblockStatus {
@@ -1275,7 +1343,15 @@ mod tests {
             false,
         );
         assert_eq!(tip, "Ad & Tracker Blocker: On (updating…)");
-        assert_eq!(cap, "Active (2 filter lists) · Updating…");
+        assert_eq!(cap, "Active (2 filter shards) · Updating…");
+        assert!(shield_is_actively_blocking(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 2,
+                busy: true,
+            },
+            false,
+        ));
 
         let (tip, cap) = format_shield_status(
             AdblockStatus {
@@ -1289,6 +1365,14 @@ mod tests {
         );
         assert_eq!(tip, "Ad & Tracker Blocker: On (no filters loaded)");
         assert_eq!(cap, "Filter lists unavailable");
+        assert!(!shield_is_actively_blocking(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 0,
+                busy: false,
+            },
+            false,
+        ));
 
         let (tip, cap) = format_shield_status(
             AdblockStatus {
@@ -1301,6 +1385,145 @@ mod tests {
             false,
         );
         assert_eq!(tip, "Ad & Tracker Blocker: On");
-        assert_eq!(cap, "Active (1 filter list)");
+        assert_eq!(cap, "Active (1 filter shard)");
+        assert!(shield_is_actively_blocking(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 1,
+                busy: false,
+            },
+            false,
+        ));
+        assert!(!shield_is_actively_blocking(
+            AdblockStatus {
+                enabled: true,
+                active_shards: 1,
+                busy: false,
+            },
+            true,
+        ));
+    }
+
+    #[test]
+    fn adblock_status_listeners_track_loading_to_active_and_loading_to_unavailable_without_navigation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Case 1: loading (0 shards, busy) -> active (2 shards, idle)
+        {
+            let root = make_unique_adblock_test_dir("status-active")?;
+            let state = new_mock_state();
+            state.borrow_mut().begin_startup_writer(false);
+            let pipeline = AdblockPipeline {
+                filter_cache_dir: root.join("filters"),
+                webkit_store_dir: root.join("webkit"),
+                store: DelayedMockFilterStore::default(),
+                state,
+            };
+
+            let observed = Rc::new(RefCell::new(Vec::<AdblockStatus>::new()));
+            let listener_id = {
+                let p = pipeline.clone();
+                let obs = Rc::clone(&observed);
+                pipeline.subscribe_status(Rc::new(move || {
+                    let st = p.state.borrow();
+                    obs.borrow_mut().push(AdblockStatus {
+                        enabled: st.enabled,
+                        active_shards: st.active_shard_count,
+                        busy: st.writer_busy,
+                    });
+                }))
+            };
+
+            let ctx = gtk4::glib::MainContext::new();
+            ctx.block_on(async {
+                let ok = pipeline
+                    .compile_and_apply_shards(vec!["[]".to_owned(), "[]".to_owned()], false, || {})
+                    .await;
+                assert!(ok);
+                assert!(!pipeline.finish_writer_and_notify());
+            });
+
+            let events = observed.borrow().clone();
+            assert_eq!(events.len(), 2);
+            assert_eq!(
+                events[0],
+                AdblockStatus {
+                    enabled: true,
+                    active_shards: 2,
+                    busy: true,
+                }
+            );
+            assert_eq!(
+                events[1],
+                AdblockStatus {
+                    enabled: true,
+                    active_shards: 2,
+                    busy: false,
+                }
+            );
+            assert!(shield_is_actively_blocking(events[1], false));
+            let (_, cap) = format_shield_status(events[1], None, false, false);
+            assert_eq!(cap, "Active (2 filter shards)");
+
+            // Unsubscribing stops further notifications.
+            pipeline.unsubscribe_status(listener_id);
+            pipeline.notify_status_listeners();
+            assert_eq!(observed.borrow().len(), 2);
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // Case 2: loading (0 shards, busy) -> unavailable (0 shards, idle)
+        {
+            let root = make_unique_adblock_test_dir("status-unavailable")?;
+            let state = new_mock_state();
+            state.borrow_mut().begin_startup_writer(false);
+            let pipeline = AdblockPipeline {
+                filter_cache_dir: root.join("filters"),
+                webkit_store_dir: root.join("webkit"),
+                store: DelayedMockFilterStore::default(),
+                state,
+            };
+
+            let observed = Rc::new(RefCell::new(Vec::<AdblockStatus>::new()));
+            {
+                let p = pipeline.clone();
+                let obs = Rc::clone(&observed);
+                let _ = pipeline.subscribe_status(Rc::new(move || {
+                    let st = p.state.borrow();
+                    obs.borrow_mut().push(AdblockStatus {
+                        enabled: st.enabled,
+                        active_shards: st.active_shard_count,
+                        busy: st.writer_busy,
+                    });
+                }));
+            }
+
+            let ctx = gtk4::glib::MainContext::new();
+            ctx.block_on(async {
+                // Simulate failed load/compile: empty shards rejected, then writer finishes.
+                let ok = pipeline
+                    .compile_and_apply_shards(Vec::new(), false, || {})
+                    .await;
+                assert!(!ok);
+                assert!(!pipeline.finish_writer_and_notify());
+            });
+
+            let events = observed.borrow().clone();
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0],
+                AdblockStatus {
+                    enabled: true,
+                    active_shards: 0,
+                    busy: false,
+                }
+            );
+            assert!(!shield_is_actively_blocking(events[0], false));
+            let (_, cap) = format_shield_status(events[0], None, false, false);
+            assert_eq!(cap, "Filter lists unavailable");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        Ok(())
     }
 }
