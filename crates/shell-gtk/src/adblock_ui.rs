@@ -1,13 +1,16 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use browser_core::{
-    load_or_build_webkit_shards, normalize_adblock_host, redact_error_for_log, refresh_filter_lists,
+    MAX_ADBLOCK_SHARDS, load_or_build_webkit_shards, normalize_adblock_host, redact_error_for_log,
+    refresh_filter_lists,
 };
 use webkit6::prelude::*;
 
@@ -15,9 +18,47 @@ const REFRESH_STAMP_FILE: &str = ".refreshed";
 const WEBKIT_ACTIVE_GEN_FILE: &str = "active-generation";
 const REFRESH_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const PERIODIC_REFRESH_CHECK_SECS: u32 = 6 * 60 * 60;
-const MAX_ADBLOCK_SHARDS: usize = 32;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 static WEBKIT_MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+trait FilterStoreBackend: Clone + 'static {
+    type Filter: Clone + 'static;
+
+    fn load<'a>(&'a self, id: String) -> BoxFuture<'a, Result<Self::Filter, String>>;
+    fn save<'a>(&'a self, id: String, json: String) -> BoxFuture<'a, Result<Self::Filter, String>>;
+    fn remove<'a>(&'a self, id: String) -> BoxFuture<'a, Result<(), String>>;
+}
+
+impl FilterStoreBackend for webkit6::UserContentFilterStore {
+    type Filter = webkit6::UserContentFilter;
+
+    fn load<'a>(&'a self, id: String) -> BoxFuture<'a, Result<Self::Filter, String>> {
+        Box::pin(async move {
+            self.load_future(&id)
+                .await
+                .map_err(|err| redact_error_for_log(&err.to_string(), false))
+        })
+    }
+
+    fn save<'a>(&'a self, id: String, json: String) -> BoxFuture<'a, Result<Self::Filter, String>> {
+        Box::pin(async move {
+            let bytes = webkit6::glib::Bytes::from_owned(json.into_bytes());
+            self.save_future(&id, &bytes)
+                .await
+                .map_err(|err| redact_error_for_log(&err.to_string(), false))
+        })
+    }
+
+    fn remove<'a>(&'a self, id: String) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.remove_future(&id)
+                .await
+                .map_err(|err| redact_error_for_log(&err.to_string(), false))
+        })
+    }
+}
 
 struct AttachedManager {
     ucm: gtk4::glib::WeakRef<webkit6::UserContentManager>,
@@ -40,43 +81,228 @@ pub fn should_apply_adblock_filters(
     global_enabled && !force_paused && (ignore_global_allowlist || !host_in_global_allowlist)
 }
 
-struct AdblockState {
+struct AdblockState<F> {
     enabled: bool,
     paused_hosts: HashSet<String>,
-    filters: Vec<webkit6::UserContentFilter>,
+    filters: Vec<F>,
     managers: Vec<AttachedManager>,
     active_generation: u64,
     active_shard_count: usize,
-    refresh_in_flight: bool,
+    writer_busy: bool,
+    pending_refresh: bool,
 }
 
-impl AdblockState {
-    fn try_begin_refresh(&mut self) -> bool {
-        if self.refresh_in_flight {
+impl<F> AdblockState<F> {
+    fn begin_startup_writer(&mut self, queue_refresh: bool) {
+        self.writer_busy = true;
+        self.pending_refresh |= queue_refresh;
+    }
+
+    /// Requests exclusive writer access for a remote refresh.
+    ///
+    /// Returns `true` if the caller acquired the writer lock and should start immediately.
+    /// Returns `false` if another writer (startup initialization or an active refresh) is
+    /// already running, recording `pending_refresh = true` so it runs once the active writer finishes.
+    fn request_refresh(&mut self) -> bool {
+        if self.writer_busy {
+            self.pending_refresh = true;
             return false;
         }
-        self.refresh_in_flight = true;
+        self.writer_busy = true;
+        self.pending_refresh = false;
         true
     }
 
-    fn finish_refresh(&mut self) {
-        self.refresh_in_flight = false;
+    /// Releases the current writer or immediately hands the lock to a queued refresh.
+    ///
+    /// Returns `true` when the caller must immediately run the queued refresh under the
+    /// retained writer lock.
+    fn finish_writer_take_pending_refresh(&mut self) -> bool {
+        if self.pending_refresh {
+            self.pending_refresh = false;
+            self.writer_busy = true;
+            true
+        } else {
+            self.writer_busy = false;
+            false
+        }
+    }
+}
+
+struct AdblockPipeline<B: FilterStoreBackend> {
+    filter_cache_dir: PathBuf,
+    webkit_store_dir: PathBuf,
+    store: B,
+    state: Rc<RefCell<AdblockState<B::Filter>>>,
+}
+
+impl<B: FilterStoreBackend> Clone for AdblockPipeline<B> {
+    fn clone(&self) -> Self {
+        Self {
+            filter_cache_dir: self.filter_cache_dir.clone(),
+            webkit_store_dir: self.webkit_store_dir.clone(),
+            store: self.store.clone(),
+            state: Rc::clone(&self.state),
+        }
+    }
+}
+
+impl<B: FilterStoreBackend> AdblockPipeline<B> {
+    async fn load_precompiled_shards(&self, on_activated: impl FnOnce()) -> bool {
+        let Some((gen_id, expected_count)) =
+            read_webkit_generation_manifest(&self.webkit_store_dir)
+        else {
+            return false;
+        };
+        if expected_count == 0 || expected_count > MAX_ADBLOCK_SHARDS {
+            return false;
+        }
+
+        let mut loaded = Vec::with_capacity(expected_count);
+        for idx in 0..expected_count {
+            let id = generation_shard_identifier(gen_id, idx);
+            match self.store.load(id).await {
+                Ok(filter) => loaded.push(filter),
+                Err(_) => return false,
+            }
+        }
+
+        let count = loaded.len();
+        {
+            let mut st = self.state.borrow_mut();
+            st.filters = loaded;
+            st.active_generation = gen_id;
+            st.active_shard_count = count;
+        }
+        on_activated();
+        tracing::info!(
+            generation = gen_id,
+            shards = count,
+            "loaded precompiled WebKit adblock filters (fast path)"
+        );
+        true
+    }
+
+    async fn compile_and_apply_shards(
+        &self,
+        shards: Vec<String>,
+        mark_refreshed: bool,
+        on_activated: impl FnOnce(),
+    ) -> bool {
+        if shards.is_empty() {
+            return false;
+        }
+        if shards.len() > MAX_ADBLOCK_SHARDS {
+            tracing::warn!(
+                shard_count = shards.len(),
+                max_shards = MAX_ADBLOCK_SHARDS,
+                "rejecting oversized adblock generation; keeping last known-good generation"
+            );
+            return false;
+        }
+
+        let (prev_gen, prev_count) = {
+            let st = self.state.borrow();
+            (st.active_generation, st.active_shard_count)
+        };
+        let manifest_gen =
+            read_webkit_generation_manifest(&self.webkit_store_dir).map_or(0, |(g, _)| g);
+        let next_gen = prev_gen.max(manifest_gen).saturating_add(1).max(1);
+
+        let expected_count = shards.len();
+        let mut compiled = Vec::with_capacity(expected_count);
+        let mut saved_ids = Vec::with_capacity(expected_count);
+
+        for (idx, json) in shards.into_iter().enumerate() {
+            let id = generation_shard_identifier(next_gen, idx);
+            match self.store.save(id.clone(), json).await {
+                Ok(filter) => {
+                    saved_ids.push(id);
+                    compiled.push(filter);
+                }
+                Err(safe_err) => {
+                    tracing::warn!(
+                        err = %safe_err,
+                        shard = %id,
+                        "WebKit failed to compile adblock shard; keeping last known-good generation"
+                    );
+                    for partial_id in saved_ids {
+                        let _ = self.store.remove(partial_id).await;
+                    }
+                    return false;
+                }
+            }
+        }
+
+        if compiled.len() != expected_count {
+            for partial_id in saved_ids {
+                let _ = self.store.remove(partial_id).await;
+            }
+            return false;
+        }
+
+        if let Err(err) =
+            write_webkit_generation_manifest(&self.webkit_store_dir, next_gen, expected_count)
+        {
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(
+                err = %safe_err,
+                "failed to persist WebKit adblock generation manifest; rolling back candidate"
+            );
+            for partial_id in saved_ids {
+                let _ = self.store.remove(partial_id).await;
+            }
+            return false;
+        }
+
+        {
+            let mut st = self.state.borrow_mut();
+            st.filters = compiled;
+            st.active_generation = next_gen;
+            st.active_shard_count = expected_count;
+        }
+        on_activated();
+
+        if mark_refreshed && let Err(err) = touch_refresh_stamp(&self.filter_cache_dir) {
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(err = %safe_err, "failed to update adblock refresh stamp");
+        }
+
+        // Best-effort prune of prior generation and any legacy pre-generation shards.
+        if prev_gen > 0 && prev_gen != next_gen {
+            for idx in 0..prev_count {
+                let old_id = generation_shard_identifier(prev_gen, idx);
+                let _ = self.store.remove(old_id).await;
+            }
+        }
+        if prev_gen == 0 {
+            for legacy_idx in 0..MAX_ADBLOCK_SHARDS {
+                let legacy_id = shard_identifier(legacy_idx);
+                if self.store.remove(legacy_id).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        tracing::info!(
+            generation = next_gen,
+            shards = expected_count,
+            "applied compiled WebKit adblock filters"
+        );
+        true
     }
 }
 
 /// Manages WebKitGTK `UserContentFilterStore` shards and live adblock toggling across open tabs.
 #[derive(Clone)]
 pub struct AdblockManager {
-    filter_cache_dir: PathBuf,
-    webkit_store_dir: PathBuf,
     list_urls: Vec<String>,
-    store: webkit6::UserContentFilterStore,
-    state: Rc<RefCell<AdblockState>>,
+    pipeline: AdblockPipeline<webkit6::UserContentFilterStore>,
 }
 
 impl AdblockManager {
     /// Creates an `AdblockManager`, compiles/loads cached or baseline shards asynchronously,
-    /// and kicks off a background remote refresh if the cache stamp is missing or stale (>24h).
+    /// and queues a serialized background remote refresh if the cache stamp is missing or stale (>24h).
     pub fn new(
         filter_cache_dir: PathBuf,
         webkit_store_dir: PathBuf,
@@ -104,16 +330,30 @@ impl AdblockManager {
             managers: Vec::new(),
             active_generation: 0,
             active_shard_count: 0,
-            refresh_in_flight: false,
+            writer_busy: false,
+            pending_refresh: false,
         }));
 
         let manager = Self {
-            filter_cache_dir: filter_cache_dir.clone(),
-            webkit_store_dir: webkit_store_dir.clone(),
             list_urls,
-            store,
-            state,
+            pipeline: AdblockPipeline {
+                filter_cache_dir: filter_cache_dir.clone(),
+                webkit_store_dir: webkit_store_dir.clone(),
+                store,
+                state,
+            },
         };
+
+        // Acquire the single writer lock synchronously before spawning startup loading so any
+        // due initial refresh (or manual refresh triggered during startup) is strictly serialized
+        // behind initialization and cannot race on generation IDs or shard pruning.
+        let due_refresh =
+            !manager.list_urls.is_empty() && needs_refresh(&filter_cache_dir, REFRESH_MAX_AGE);
+        manager
+            .pipeline
+            .state
+            .borrow_mut()
+            .begin_startup_writer(due_refresh);
 
         // Fast-path startup: mmap already-compiled WebKit binary DFAs (<2ms) without
         // re-reading or recompiling EasyList JSON shards on every launch. Fall back to
@@ -122,54 +362,63 @@ impl AdblockManager {
             let manager_clone = manager.clone();
             let cache_dir = filter_cache_dir.clone();
             gtk4::glib::MainContext::default().spawn_local(async move {
-                if manager_clone.load_precompiled_shards().await {
-                    return;
-                }
+                let loaded = manager_clone
+                    .pipeline
+                    .load_precompiled_shards(|| manager_clone.apply_filters_to_all())
+                    .await;
+                if !loaded {
+                    let (tx, rx) = async_channel::bounded::<Vec<String>>(1);
+                    let spawn_res = std::thread::Builder::new()
+                        .name("cavatina-adblock-init".into())
+                        .spawn(move || match load_or_build_webkit_shards(&cache_dir) {
+                            Ok(shards) => {
+                                let _ = tx.send_blocking(shards);
+                            }
+                            Err(err) => {
+                                let safe_err = redact_error_for_log(&err.to_string(), false);
+                                tracing::warn!(
+                                    err = %safe_err,
+                                    "failed to load/compile initial adblock shards"
+                                );
+                            }
+                        });
 
-                let (tx, rx) = async_channel::bounded::<Vec<String>>(1);
-                let _ = std::thread::Builder::new()
-                    .name("cavatina-adblock-init".into())
-                    .spawn(move || match load_or_build_webkit_shards(&cache_dir) {
-                        Ok(shards) => {
-                            let _ = tx.send_blocking(shards);
-                        }
-                        Err(err) => {
-                            let safe_err = redact_error_for_log(&err.to_string(), false);
-                            tracing::warn!(
-                                err = %safe_err,
-                                "failed to load/compile initial adblock shards"
-                            );
-                        }
-                    });
-
-                if let Ok(shards) = rx.recv().await {
-                    let _ = manager_clone.compile_and_apply_shards(shards, false).await;
+                    if let Err(err) = spawn_res {
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(err = %safe_err, "failed to spawn adblock init thread");
+                    } else if let Ok(shards) = rx.recv().await {
+                        let _ = manager_clone
+                            .pipeline
+                            .compile_and_apply_shards(shards, false, || {
+                                manager_clone.apply_filters_to_all()
+                            })
+                            .await;
+                    }
                 }
+                manager_clone.finish_writer_and_run_pending();
             });
         }
 
         if !manager.list_urls.is_empty() {
-            if needs_refresh(&filter_cache_dir, REFRESH_MAX_AGE) {
-                manager.refresh_remote_lists();
-            }
-
             // Keep filter lists fresh automatically even when Cavatina stays open for days.
-            let weak_state = Rc::downgrade(&manager.state);
+            let weak_state = Rc::downgrade(&manager.pipeline.state);
             let periodic_cache_dir = filter_cache_dir;
             let periodic_webkit_dir = webkit_store_dir;
             let periodic_urls = manager.list_urls.clone();
-            let periodic_store = manager.store.clone();
+            let periodic_store = manager.pipeline.store.clone();
             gtk4::glib::timeout_add_seconds_local(PERIODIC_REFRESH_CHECK_SECS, move || {
                 let Some(state) = weak_state.upgrade() else {
                     return gtk4::glib::ControlFlow::Break;
                 };
                 if needs_refresh(&periodic_cache_dir, REFRESH_MAX_AGE) {
                     let mgr = Self {
-                        filter_cache_dir: periodic_cache_dir.clone(),
-                        webkit_store_dir: periodic_webkit_dir.clone(),
                         list_urls: periodic_urls.clone(),
-                        store: periodic_store.clone(),
-                        state,
+                        pipeline: AdblockPipeline {
+                            filter_cache_dir: periodic_cache_dir.clone(),
+                            webkit_store_dir: periodic_webkit_dir.clone(),
+                            store: periodic_store.clone(),
+                            state,
+                        },
                     };
                     mgr.refresh_remote_lists();
                 }
@@ -182,7 +431,7 @@ impl AdblockManager {
 
     /// Registers a tab's `UserContentManager` (via `WeakRef`) and applies active filters immediately if enabled.
     pub fn attach(&self, ucm: &webkit6::UserContentManager) {
-        let mut st = self.state.borrow_mut();
+        let mut st = self.pipeline.state.borrow_mut();
         st.managers.retain(|entry| entry.ucm.upgrade().is_some());
         let applied = st.enabled && !st.filters.is_empty();
         st.managers.push(AttachedManager {
@@ -210,7 +459,7 @@ impl AdblockManager {
     ) {
         let host = uri.and_then(extract_adblock_host);
         let action: Option<(bool, Vec<webkit6::UserContentFilter>)> = {
-            let mut st = self.state.borrow_mut();
+            let mut st = self.pipeline.state.borrow_mut();
             st.managers.retain(|entry| entry.ucm.upgrade().is_some());
             let host_in_allowlist = host.as_deref().is_some_and(|h| st.paused_hosts.contains(h));
             let should_apply = should_apply_adblock_filters(
@@ -259,7 +508,7 @@ impl AdblockManager {
 
     /// Returns whether adblocking is globally enabled.
     pub fn is_enabled(&self) -> bool {
-        self.state.borrow().enabled
+        self.pipeline.state.borrow().enabled
     }
 
     /// Returns whether adblocking is paused for `host` in the persistent allowlist.
@@ -267,7 +516,7 @@ impl AdblockManager {
         let Some(norm) = normalize_adblock_host(host) else {
             return false;
         };
-        self.state.borrow().paused_hosts.contains(&norm)
+        self.pipeline.state.borrow().paused_hosts.contains(&norm)
     }
 
     /// Updates per-host pause state and immediately refreshes filters on all live tabs.
@@ -276,7 +525,7 @@ impl AdblockManager {
             return;
         };
         {
-            let mut st = self.state.borrow_mut();
+            let mut st = self.pipeline.state.borrow_mut();
             if paused {
                 st.paused_hosts.insert(norm);
             } else {
@@ -289,7 +538,7 @@ impl AdblockManager {
     /// Sets global adblock enabled state and immediately refreshes filters across all live tabs.
     pub fn set_enabled(&self, enabled: bool) -> bool {
         {
-            let mut st = self.state.borrow_mut();
+            let mut st = self.pipeline.state.borrow_mut();
             st.enabled = enabled;
         }
         self.apply_filters_to_all();
@@ -306,19 +555,39 @@ impl AdblockManager {
     /// Fetches configured HTTPS filter lists in a background thread and atomically
     /// compiles + activates a new generation into live tabs.
     ///
-    /// Prevents overlapping refresh jobs and only marks the refresh stamp fresh after
-    /// all shards compile and activate cleanly.
+    /// Serialized behind startup initialization and any active refresh job; only marks
+    /// the refresh stamp fresh after all shards compile and activate cleanly.
     pub fn refresh_remote_lists(&self) {
         if self.list_urls.is_empty() {
             return;
         }
-        if !self.state.borrow_mut().try_begin_refresh() {
-            tracing::debug!("skipping overlapping adblock filter refresh");
+        if !self.pipeline.state.borrow_mut().request_refresh() {
+            tracing::debug!("queued adblock refresh behind active writer");
             return;
         }
+        self.run_remote_refresh_locked();
+    }
 
+    fn finish_writer_and_run_pending(&self) {
+        let run_next = self
+            .pipeline
+            .state
+            .borrow_mut()
+            .finish_writer_take_pending_refresh();
+        if run_next && !self.list_urls.is_empty() {
+            self.run_remote_refresh_locked();
+        } else if run_next {
+            let _ = self
+                .pipeline
+                .state
+                .borrow_mut()
+                .finish_writer_take_pending_refresh();
+        }
+    }
+
+    fn run_remote_refresh_locked(&self) {
         let manager = self.clone();
-        let cache_dir = self.filter_cache_dir.clone();
+        let cache_dir = self.pipeline.filter_cache_dir.clone();
         let urls = self.list_urls.clone();
         let (tx, rx) = async_channel::bounded::<Option<Vec<String>>>(1);
 
@@ -341,7 +610,7 @@ impl AdblockManager {
         if let Err(err) = spawn_res {
             let safe_err = redact_error_for_log(&err.to_string(), false);
             tracing::warn!(err = %safe_err, "failed to spawn adblock refresh thread");
-            self.state.borrow_mut().finish_refresh();
+            self.finish_writer_and_run_pending();
             return;
         }
 
@@ -351,148 +620,17 @@ impl AdblockManager {
                     shards = shards.len(),
                     "compiling refreshed adblock shards into WebKit"
                 );
-                let _ = manager.compile_and_apply_shards(shards, true).await;
+                let _ = manager
+                    .pipeline
+                    .compile_and_apply_shards(shards, true, || manager.apply_filters_to_all())
+                    .await;
             }
-            manager.state.borrow_mut().finish_refresh();
+            manager.finish_writer_and_run_pending();
         });
     }
 
-    async fn load_precompiled_shards(&self) -> bool {
-        let Some((gen_id, expected_count)) =
-            read_webkit_generation_manifest(&self.webkit_store_dir)
-        else {
-            return false;
-        };
-        if expected_count == 0 || expected_count > MAX_ADBLOCK_SHARDS {
-            return false;
-        }
-
-        let mut loaded = Vec::with_capacity(expected_count);
-        for idx in 0..expected_count {
-            let id = generation_shard_identifier(gen_id, idx);
-            match self.store.load_future(&id).await {
-                Ok(filter) => loaded.push(filter),
-                Err(_) => return false,
-            }
-        }
-
-        let count = loaded.len();
-        {
-            let mut st = self.state.borrow_mut();
-            st.filters = loaded;
-            st.active_generation = gen_id;
-            st.active_shard_count = count;
-        }
-        self.apply_filters_to_all();
-        tracing::info!(
-            generation = gen_id,
-            shards = count,
-            "loaded precompiled WebKit adblock filters (fast path)"
-        );
-        true
-    }
-
-    async fn compile_and_apply_shards(&self, shards: Vec<String>, mark_refreshed: bool) -> bool {
-        let bounded_shards: Vec<String> = shards.into_iter().take(MAX_ADBLOCK_SHARDS).collect();
-        if bounded_shards.is_empty() {
-            return false;
-        }
-
-        let (prev_gen, prev_count) = {
-            let st = self.state.borrow();
-            (st.active_generation, st.active_shard_count)
-        };
-        let manifest_gen =
-            read_webkit_generation_manifest(&self.webkit_store_dir).map_or(0, |(g, _)| g);
-        let next_gen = prev_gen.max(manifest_gen).saturating_add(1).max(1);
-
-        let expected_count = bounded_shards.len();
-        let mut compiled = Vec::with_capacity(expected_count);
-        let mut saved_ids = Vec::with_capacity(expected_count);
-
-        for (idx, json) in bounded_shards.into_iter().enumerate() {
-            let id = generation_shard_identifier(next_gen, idx);
-            let bytes = webkit6::glib::Bytes::from_owned(json.into_bytes());
-            match self.store.save_future(&id, &bytes).await {
-                Ok(filter) => {
-                    saved_ids.push(id);
-                    compiled.push(filter);
-                }
-                Err(err) => {
-                    let safe_err = redact_error_for_log(&err.to_string(), false);
-                    tracing::warn!(
-                        err = %safe_err,
-                        shard = %id,
-                        "WebKit failed to compile adblock shard; keeping last known-good generation"
-                    );
-                    for partial_id in saved_ids {
-                        let _ = self.store.remove_future(&partial_id).await;
-                    }
-                    return false;
-                }
-            }
-        }
-
-        if compiled.len() != expected_count {
-            for partial_id in saved_ids {
-                let _ = self.store.remove_future(&partial_id).await;
-            }
-            return false;
-        }
-
-        if let Err(err) =
-            write_webkit_generation_manifest(&self.webkit_store_dir, next_gen, expected_count)
-        {
-            let safe_err = redact_error_for_log(&err.to_string(), false);
-            tracing::warn!(
-                err = %safe_err,
-                "failed to persist WebKit adblock generation manifest; rolling back candidate"
-            );
-            for partial_id in saved_ids {
-                let _ = self.store.remove_future(&partial_id).await;
-            }
-            return false;
-        }
-
-        {
-            let mut st = self.state.borrow_mut();
-            st.filters = compiled;
-            st.active_generation = next_gen;
-            st.active_shard_count = expected_count;
-        }
-        self.apply_filters_to_all();
-
-        if mark_refreshed && let Err(err) = touch_refresh_stamp(&self.filter_cache_dir) {
-            let safe_err = redact_error_for_log(&err.to_string(), false);
-            tracing::warn!(err = %safe_err, "failed to update adblock refresh stamp");
-        }
-
-        // Best-effort prune of prior generation and any legacy pre-generation shards.
-        if prev_gen > 0 && prev_gen != next_gen {
-            for idx in 0..prev_count {
-                let old_id = generation_shard_identifier(prev_gen, idx);
-                let _ = self.store.remove_future(&old_id).await;
-            }
-        }
-        if prev_gen == 0 {
-            for legacy_idx in 0..MAX_ADBLOCK_SHARDS {
-                let legacy_id = shard_identifier(legacy_idx);
-                if self.store.remove_future(&legacy_id).await.is_err() {
-                    break;
-                }
-            }
-        }
-
-        tracing::info!(
-            generation = next_gen,
-            shards = expected_count,
-            "applied compiled WebKit adblock filters"
-        );
-        true
-    }
-
     fn apply_filters_to_all(&self) {
-        let mut st = self.state.borrow_mut();
+        let mut st = self.pipeline.state.borrow_mut();
         st.managers.retain(|entry| entry.ucm.upgrade().is_some());
         let enabled = st.enabled;
         let filters: Vec<webkit6::UserContentFilter> = st.filters.clone();
@@ -666,19 +804,293 @@ mod tests {
 
     #[test]
     fn refresh_overlap_guard_prevents_concurrent_jobs_and_resets_cleanly() {
-        let mut st = AdblockState {
+        let mut st = AdblockState::<String> {
             enabled: true,
             paused_hosts: HashSet::new(),
             filters: Vec::new(),
             managers: Vec::new(),
             active_generation: 1,
             active_shard_count: 2,
-            refresh_in_flight: false,
+            writer_busy: false,
+            pending_refresh: false,
         };
-        assert!(st.try_begin_refresh());
-        assert!(!st.try_begin_refresh());
-        st.finish_refresh();
-        assert!(st.try_begin_refresh());
+        st.begin_startup_writer(false);
+        assert!(st.writer_busy);
+        assert!(!st.request_refresh());
+        assert!(st.pending_refresh);
+        assert!(st.finish_writer_take_pending_refresh());
+        assert!(st.writer_busy);
+        assert!(!st.pending_refresh);
+        assert!(!st.finish_writer_take_pending_refresh());
+        assert!(!st.writer_busy);
+        assert!(st.request_refresh());
+        assert!(!st.request_refresh());
+        assert!(st.finish_writer_take_pending_refresh());
+        assert!(!st.finish_writer_take_pending_refresh());
+    }
+
+    #[derive(Clone, Default)]
+    struct DelayedMockFilterStore {
+        entries: Rc<RefCell<std::collections::HashMap<String, String>>>,
+        save_gate: Rc<RefCell<Option<async_channel::Receiver<()>>>>,
+        entered_tx: Rc<RefCell<Option<async_channel::Sender<String>>>>,
+        active_saves: Rc<std::cell::Cell<usize>>,
+        max_concurrent_saves: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl FilterStoreBackend for DelayedMockFilterStore {
+        type Filter = String;
+
+        fn load<'a>(&'a self, id: String) -> BoxFuture<'a, Result<Self::Filter, String>> {
+            let entries = Rc::clone(&self.entries);
+            Box::pin(async move {
+                entries
+                    .borrow()
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| "not found".to_owned())
+            })
+        }
+
+        fn save<'a>(
+            &'a self,
+            id: String,
+            json: String,
+        ) -> BoxFuture<'a, Result<Self::Filter, String>> {
+            let entries = Rc::clone(&self.entries);
+            let save_gate = Rc::clone(&self.save_gate);
+            let entered_tx = Rc::clone(&self.entered_tx);
+            let active_saves = Rc::clone(&self.active_saves);
+            let max_concurrent = Rc::clone(&self.max_concurrent_saves);
+            Box::pin(async move {
+                let active = active_saves.get() + 1;
+                active_saves.set(active);
+                if active > max_concurrent.get() {
+                    max_concurrent.set(active);
+                }
+
+                if let Some(tx) = entered_tx.borrow().clone() {
+                    let _ = tx.try_send(id.clone());
+                }
+                let gate = save_gate.borrow_mut().take();
+                if let Some(rx) = gate {
+                    let _ = rx.recv().await;
+                }
+
+                entries.borrow_mut().insert(id, json.clone());
+                active_saves.set(active_saves.get().saturating_sub(1));
+                Ok(json)
+            })
+        }
+
+        fn remove<'a>(&'a self, id: String) -> BoxFuture<'a, Result<(), String>> {
+            let entries = Rc::clone(&self.entries);
+            Box::pin(async move {
+                entries
+                    .borrow_mut()
+                    .remove(&id)
+                    .map(|_| ())
+                    .ok_or_else(|| "not found".to_owned())
+            })
+        }
+    }
+
+    fn make_unique_adblock_test_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "cavatina-adblock-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn new_mock_state() -> Rc<RefCell<AdblockState<String>>> {
+        Rc::new(RefCell::new(AdblockState {
+            enabled: true,
+            paused_hosts: HashSet::new(),
+            filters: Vec::new(),
+            managers: Vec::new(),
+            active_generation: 0,
+            active_shard_count: 0,
+            writer_busy: false,
+            pending_refresh: false,
+        }))
+    }
+
+    #[test]
+    fn overlapping_startup_and_refresh_serialize_with_delayed_store_and_survive_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = make_unique_adblock_test_dir("serial")?;
+        let cache_dir = root.join("filters");
+        let store_dir = root.join("webkit");
+        let store = DelayedMockFilterStore::default();
+        let (entered_tx, entered_rx) = async_channel::bounded::<String>(4);
+        let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
+        *store.entered_tx.borrow_mut() = Some(entered_tx);
+        *store.save_gate.borrow_mut() = Some(gate_rx);
+
+        let state = new_mock_state();
+        let pipeline = AdblockPipeline {
+            filter_cache_dir: cache_dir.clone(),
+            webkit_store_dir: store_dir.clone(),
+            store: store.clone(),
+            state: Rc::clone(&state),
+        };
+
+        let ctx = gtk4::glib::MainContext::default();
+        let outcome: Result<(), String> = ctx.block_on(async {
+            // Startup acquires the single writer lock with a due refresh queued.
+            pipeline.state.borrow_mut().begin_startup_writer(true);
+
+            let (startup_done_tx, startup_done_rx) = async_channel::bounded::<()>(1);
+            let p_startup = pipeline.clone();
+            ctx.spawn_local(async move {
+                let loaded = p_startup.load_precompiled_shards(|| {}).await;
+                assert!(!loaded);
+                let ok = p_startup
+                    .compile_and_apply_shards(
+                        vec!["[{\"src\":\"startup\",\"i\":0}]".to_owned()],
+                        false,
+                        || {},
+                    )
+                    .await;
+                assert!(ok);
+
+                // Hand off the retained writer lock to the queued refresh.
+                let run_next = p_startup
+                    .state
+                    .borrow_mut()
+                    .finish_writer_take_pending_refresh();
+                assert!(run_next);
+                let ok_refresh = p_startup
+                    .compile_and_apply_shards(
+                        vec![
+                            "[{\"src\":\"refresh\",\"i\":0}]".to_owned(),
+                            "[{\"src\":\"refresh\",\"i\":1}]".to_owned(),
+                        ],
+                        true,
+                        || {},
+                    )
+                    .await;
+                assert!(ok_refresh);
+                let run_more = p_startup
+                    .state
+                    .borrow_mut()
+                    .finish_writer_take_pending_refresh();
+                assert!(!run_more);
+                let _ = startup_done_tx.send(()).await;
+            });
+
+            // Wait until startup is paused mid-save on gen 1 shard 0.
+            let first_saved = entered_rx.recv().await.map_err(|e| e.to_string())?;
+            if first_saved != "cavatina-adblock-g1-0" {
+                return Err(format!("expected g1-0 first, got {first_saved}"));
+            }
+
+            // A refresh requested while startup is paused must queue instead of overlapping.
+            if pipeline.state.borrow_mut().request_refresh() {
+                return Err("refresh must not acquire writer while startup is in flight".into());
+            }
+
+            // Release the delayed startup save and wait for startup + queued refresh to finish.
+            gate_tx.send(()).await.map_err(|e| e.to_string())?;
+            startup_done_rx.recv().await.map_err(|e| e.to_string())?;
+            Ok(())
+        });
+        outcome?;
+
+        assert_eq!(store.max_concurrent_saves.get(), 1);
+        assert!(!state.borrow().writer_busy);
+        assert_eq!(state.borrow().active_generation, 2);
+        assert_eq!(state.borrow().active_shard_count, 2);
+        assert!(!needs_refresh(&cache_dir, Duration::from_secs(3600)));
+        assert!(!store.entries.borrow().contains_key("cavatina-adblock-g1-0"));
+
+        // Simulate restart: a fresh pipeline over the same store must load gen 2 intact.
+        let restart_state = new_mock_state();
+        let restart_pipeline = AdblockPipeline {
+            filter_cache_dir: cache_dir,
+            webkit_store_dir: store_dir,
+            store,
+            state: Rc::clone(&restart_state),
+        };
+        let loaded = ctx.block_on(restart_pipeline.load_precompiled_shards(|| {}));
+        assert!(loaded);
+        assert_eq!(restart_state.borrow().active_generation, 2);
+        assert_eq!(restart_state.borrow().active_shard_count, 2);
+        assert_eq!(
+            restart_state.borrow().filters,
+            vec![
+                "[{\"src\":\"refresh\",\"i\":0}]".to_owned(),
+                "[{\"src\":\"refresh\",\"i\":1}]".to_owned(),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_generation_33_shards_rejected_as_unit_preserving_32_shard_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = make_unique_adblock_test_dir("oversized")?;
+        let cache_dir = root.join("filters");
+        let store_dir = root.join("webkit");
+        let store = DelayedMockFilterStore::default();
+        let state = new_mock_state();
+        let pipeline = AdblockPipeline {
+            filter_cache_dir: cache_dir.clone(),
+            webkit_store_dir: store_dir.clone(),
+            store: store.clone(),
+            state: Rc::clone(&state),
+        };
+
+        let ctx = gtk4::glib::MainContext::default();
+        let gen1: Vec<String> = (0..MAX_ADBLOCK_SHARDS)
+            .map(|i| format!("[{{\"g\":1,\"i\":{i}}}]"))
+            .collect();
+        let ok_32 = ctx.block_on(pipeline.compile_and_apply_shards(gen1.clone(), false, || {}));
+        assert!(ok_32);
+        assert_eq!(state.borrow().active_generation, 1);
+        assert_eq!(state.borrow().active_shard_count, 32);
+        assert_eq!(read_webkit_generation_manifest(&store_dir), Some((1, 32)));
+        assert!(!cache_dir.join(REFRESH_STAMP_FILE).exists());
+
+        // Attempt an oversized 33-shard refresh with mark_refreshed=true: must reject as a unit.
+        let gen2_oversized: Vec<String> = (0..=MAX_ADBLOCK_SHARDS)
+            .map(|i| format!("[{{\"g\":2,\"i\":{i}}}]"))
+            .collect();
+        let ok_33 = ctx.block_on(pipeline.compile_and_apply_shards(gen2_oversized, true, || {}));
+        assert!(!ok_33);
+        assert_eq!(state.borrow().active_generation, 1);
+        assert_eq!(state.borrow().active_shard_count, 32);
+        assert_eq!(state.borrow().filters, gen1);
+        assert_eq!(read_webkit_generation_manifest(&store_dir), Some((1, 32)));
+        assert!(!cache_dir.join(REFRESH_STAMP_FILE).exists());
+        assert!(
+            store
+                .entries
+                .borrow()
+                .keys()
+                .all(|k| !k.starts_with("cavatina-adblock-g2-"))
+        );
+
+        // Excessive manifest count must fail cleanly without loading.
+        std::fs::write(store_dir.join(WEBKIT_ACTIVE_GEN_FILE), "9 999999999\n")?;
+        assert_eq!(read_webkit_generation_manifest(&store_dir), None);
+        let restart_pipeline = AdblockPipeline {
+            filter_cache_dir: cache_dir,
+            webkit_store_dir: store_dir,
+            store,
+            state: new_mock_state(),
+        };
+        assert!(!ctx.block_on(restart_pipeline.load_precompiled_shards(|| {})));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]

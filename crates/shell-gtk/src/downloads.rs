@@ -177,7 +177,6 @@ impl NormalDownloadRouter {
             .retain(|entry| entry.window_id != window_id && entry.window.upgrade().is_some());
     }
 
-    #[cfg(test)]
     pub(crate) fn live_registered_count(&self) -> usize {
         self.inner.borrow().windows.len()
     }

@@ -22,6 +22,9 @@ pub const DEFAULT_FILTER_LIST_URLS: &[&str] = &[
 /// Maximum number of WebKit Content Blocking rules placed into a single JSON shard.
 pub const MAX_RULES_PER_WEBKIT_SHARD: usize = 45_000;
 
+/// Maximum number of WebKit Content Blocking JSON shards permitted in a single generation.
+pub const MAX_ADBLOCK_SHARDS: usize = 32;
+
 /// Maximum number of remote filter list URLs fetched in a single refresh.
 pub const MAX_FILTER_LIST_URLS: usize = 16;
 
@@ -95,7 +98,13 @@ pub fn compile_rules_to_webkit_shards(
     }
 
     let shard_size = max_rules_per_shard.max(1);
-    let mut shards = Vec::with_capacity(cb_rules.len().div_ceil(shard_size));
+    let shard_count = cb_rules.len().div_ceil(shard_size);
+    if shard_count > MAX_ADBLOCK_SHARDS {
+        return Err(CoreError::InvalidState(format!(
+            "adblock filter set exceeds maximum shard limit ({MAX_ADBLOCK_SHARDS})"
+        )));
+    }
+    let mut shards = Vec::with_capacity(shard_count);
     for chunk in cb_rules.chunks(shard_size) {
         let json = serde_json::to_string(chunk).map_err(|err| {
             CoreError::InvalidState(format!(
@@ -318,7 +327,8 @@ fn parse_generation_manifest(raw: &str) -> Option<(u64, usize)> {
     let mut parts = raw.split_whitespace();
     let gen_id = parts.next()?.parse::<u64>().ok()?;
     let shard_count = parts.next()?.parse::<usize>().ok()?;
-    if parts.next().is_some() || gen_id == 0 || shard_count == 0 {
+    if parts.next().is_some() || gen_id == 0 || shard_count == 0 || shard_count > MAX_ADBLOCK_SHARDS
+    {
         return None;
     }
     Some((gen_id, shard_count))
@@ -381,7 +391,6 @@ fn read_cached_shards(filter_dir: &Path) -> crate::Result<Option<Vec<String>>> {
             }
         }
         if complete && shards.len() == expected_count {
-            prune_inactive_generations(filter_dir, gen_id);
             return Ok(Some(shards));
         }
         return Ok(None);
@@ -389,7 +398,7 @@ fn read_cached_shards(filter_dir: &Path) -> crate::Result<Option<Vec<String>>> {
 
     // Legacy flat shard fallback for profiles created before generation manifests.
     let files = list_shard_files(filter_dir)?;
-    if files.is_empty() {
+    if files.is_empty() || files.len() > MAX_ADBLOCK_SHARDS {
         return Ok(None);
     }
 
@@ -413,6 +422,11 @@ fn persist_shards(filter_dir: &Path, shards: &[String]) -> crate::Result<()> {
         return Err(CoreError::InvalidState(
             "cannot persist empty adblock shard generation".into(),
         ));
+    }
+    if shards.len() > MAX_ADBLOCK_SHARDS {
+        return Err(CoreError::InvalidState(format!(
+            "adblock shard generation exceeds maximum shard limit ({MAX_ADBLOCK_SHARDS})"
+        )));
     }
 
     ensure_private_dir(filter_dir)?;
@@ -803,16 +817,51 @@ mod tests {
         fs::create_dir_all(&orphan_dir)?;
         fs::write(orphan_dir.join("shard-0.json"), "[{\"partial\":true}]")?;
 
-        // Reading must still serve complete gen-1 and prune the interrupted orphan dir.
+        // Reading must still serve complete gen-1 without deleting the staged/orphan gen-2 dir
+        // (only the writer prunes inactive generations after flipping `active-generation`).
         assert_eq!(read_cached_shards(dir.path())?, Some(gen1));
-        assert!(!orphan_dir.exists());
+        assert!(orphan_dir.exists());
 
-        // Persisting a new complete generation atomically promotes gen-2 and prunes gen-1.
+        // Persisting a new complete generation replaces gen-2 cleanly and prunes gen-1.
         let gen2 = vec!["[{\"gen\":2,\"idx\":0}]".to_owned()];
         persist_shards(dir.path(), &gen2)?;
         assert_eq!(read_active_generation(dir.path()), Some((2, 1)));
         assert_eq!(read_cached_shards(dir.path())?, Some(gen2));
         assert!(!generation_dir(dir.path(), 1).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn shard_limit_enforces_32_allows_rejects_33_and_rejects_excessive_manifest_count() -> TestResult
+    {
+        assert_eq!(parse_generation_manifest("1 32\n"), Some((1, 32)));
+        assert_eq!(parse_generation_manifest("1 33\n"), None);
+        assert_eq!(parse_generation_manifest("1 999999999\n"), None);
+
+        let dir = tempfile::tempdir()?;
+        let gen1: Vec<String> = (0..MAX_ADBLOCK_SHARDS)
+            .map(|i| format!("[{{\"gen\":1,\"idx\":{i}}}]"))
+            .collect();
+        persist_shards(dir.path(), &gen1)?;
+        assert_eq!(read_active_generation(dir.path()), Some((1, 32)));
+        assert_eq!(read_cached_shards(dir.path())?, Some(gen1.clone()));
+
+        let oversized: Vec<String> = (0..=MAX_ADBLOCK_SHARDS)
+            .map(|i| format!("[{{\"gen\":2,\"idx\":{i}}}]"))
+            .collect();
+        assert!(persist_shards(dir.path(), &oversized).is_err());
+        assert_eq!(read_active_generation(dir.path()), Some((1, 32)));
+        assert_eq!(read_cached_shards(dir.path())?, Some(gen1));
+        assert!(!generation_dir(dir.path(), 2).exists());
+
+        // Excessive count in manifest must be rejected before allocation.
+        let corrupt_dir = tempfile::tempdir()?;
+        fs::write(
+            corrupt_dir.path().join(ACTIVE_GENERATION_FILE),
+            "9 999999999\n",
+        )?;
+        assert_eq!(read_active_generation(corrupt_dir.path()), None);
+        assert_eq!(read_cached_shards(corrupt_dir.path())?, None);
         Ok(())
     }
 }

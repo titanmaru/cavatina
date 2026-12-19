@@ -3962,6 +3962,174 @@ fn escape_html(input: &str) -> String {
     escaped
 }
 
+/// Runs repeated Normal and Private window create/present/close/destroy cycles on the
+/// caller's OS main thread and verifies deterministic finalization with bounded RSS.
+///
+/// Requires `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` to be explicitly set
+/// so the user's real Cavatina profile is never touched.
+pub fn run_gtk_window_lifecycle_check() -> Result<(), Box<dyn std::error::Error>> {
+    for var in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+        if std::env::var_os(var).is_none_or(|v| v.is_empty()) {
+            return Err(format!(
+                    "{var} must be set to an isolated temporary directory before running lifecycle check"
+                )
+                .into());
+        }
+    }
+
+    fn read_vm_rss_kib() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    fn drain_main_context(rounds: usize) {
+        let ctx = gtk4::glib::MainContext::default();
+        for _ in 0..rounds {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+    }
+
+    let app = adw::Application::builder()
+        .application_id("dev.titanmaru.Cavatina.LifecycleTest")
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let test_result: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+    let result_slot = Rc::clone(&test_result);
+    app.connect_activate(move |app| {
+            let outcome: Result<(), String> = (|| {
+                let config = Rc::new(RefCell::new(Config {
+                    adblock_enabled: false,
+                    adblock_list_urls: Vec::new(),
+                    ..Config::default()
+                }));
+                let storage = Rc::new(Storage::open_in_memory().map_err(|e| e.to_string())?);
+                let coord = Rc::new(SessionCoordinator::new(Rc::clone(&storage)));
+
+                // Warm up WebKit/GTK one-time caches with one Normal + one Private cycle.
+                for mode in [WindowMode::Normal, WindowMode::Private] {
+                    let (win, opener) = build_window_with_startup(
+                        app,
+                        Rc::clone(&config),
+                        Rc::clone(&storage),
+                        Rc::clone(&coord),
+                        mode,
+                        WindowStartup::Fresh,
+                    );
+                    win.present();
+                    drain_main_context(4);
+                    win.close();
+                    win.destroy();
+                    drop(opener);
+                    drop(win);
+                    drain_main_context(6);
+                }
+
+                let rss_baseline = read_vm_rss_kib().unwrap_or(0);
+                let mut leaked_normal = 0usize;
+                let mut leaked_private = 0usize;
+
+                for i in 0..10 {
+                    let (win_n, opener_n) = build_window_with_startup(
+                        app,
+                        Rc::clone(&config),
+                        Rc::clone(&storage),
+                        Rc::clone(&coord),
+                        WindowMode::Normal,
+                        WindowStartup::Fresh,
+                    );
+                    let destroyed_n = Rc::new(Cell::new(false));
+                    {
+                        let destroyed_n = Rc::clone(&destroyed_n);
+                        win_n.connect_destroy(move |_| destroyed_n.set(true));
+                    }
+                    let weak_n = win_n.downgrade();
+                    win_n.present();
+                    drain_main_context(3);
+                    win_n.close();
+                    win_n.destroy();
+                    drop(opener_n);
+                    drop(win_n);
+                    drain_main_context(6);
+                    if !destroyed_n.get() {
+                        return Err(format!("normal cycle {i} did not emit destroy"));
+                    }
+                    if weak_n.upgrade().is_some() {
+                        leaked_normal += 1;
+                    }
+
+                    let (win_p, opener_p) = build_window_with_startup(
+                        app,
+                        Rc::clone(&config),
+                        Rc::clone(&storage),
+                        Rc::clone(&coord),
+                        WindowMode::Private,
+                        WindowStartup::Fresh,
+                    );
+                    let destroyed_p = Rc::new(Cell::new(false));
+                    {
+                        let destroyed_p = Rc::clone(&destroyed_p);
+                        win_p.connect_destroy(move |_| destroyed_p.set(true));
+                    }
+                    let weak_p = win_p.downgrade();
+                    win_p.present();
+                    drain_main_context(3);
+                    win_p.close();
+                    win_p.destroy();
+                    drop(opener_p);
+                    drop(win_p);
+                    drain_main_context(6);
+                    if !destroyed_p.get() {
+                        return Err(format!("private cycle {i} did not emit destroy"));
+                    }
+                    if weak_p.upgrade().is_some() {
+                        leaked_private += 1;
+                    }
+                }
+
+                let rss_after = read_vm_rss_kib().unwrap_or(0);
+                eprintln!(
+                    "LIFECYCLE_MEASURE: cycles=10x(normal+private) baseline_rss_kib={rss_baseline} after_rss_kib={rss_after} delta_kib={} leaked_normal={leaked_normal} leaked_private={leaked_private}",
+                    rss_after.saturating_sub(rss_baseline)
+                );
+
+                if leaked_normal != 0 {
+                    return Err(format!("leaked {leaked_normal} closed Normal windows"));
+                }
+                if leaked_private != 0 {
+                    return Err(format!("leaked {leaked_private} closed Private windows"));
+                }
+                if coord.has_live_normal_window() {
+                    return Err("SessionCoordinator still reported a live normal window".into());
+                }
+                if coord.normal_downloads().live_registered_count() != 0 {
+                    return Err("NormalDownloadRouter still had registered windows".into());
+                }
+                Ok(())
+            })();
+            *result_slot.borrow_mut() = Some(outcome);
+            app.quit();
+        });
+
+    let _ = app.run_with_args::<&str>(&[]);
+    match test_result.borrow_mut().take() {
+        Some(Ok(())) => Ok(()),
+        Some(Err(msg)) => Err(msg.into()),
+        None => Err("GTK lifecycle check activate handler did not run".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4490,163 +4658,5 @@ mod tests {
             Some(SPEED_DIAL_URL),
             "https://example.com",
         ));
-    }
-
-    #[test]
-    #[ignore = "requires live GTK display; run with isolated XDG dirs"]
-    fn gtk_repeated_normal_and_private_window_lifecycle_frees_windows()
-    -> Result<(), Box<dyn std::error::Error>> {
-        fn read_vm_rss_kib() -> Option<u64> {
-            let status = std::fs::read_to_string("/proc/self/status").ok()?;
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    return rest.split_whitespace().next()?.parse::<u64>().ok();
-                }
-            }
-            None
-        }
-
-        fn drain_main_context(rounds: usize) {
-            let ctx = gtk4::glib::MainContext::default();
-            for _ in 0..rounds {
-                while ctx.pending() {
-                    ctx.iteration(false);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            }
-            while ctx.pending() {
-                ctx.iteration(false);
-            }
-        }
-
-        adw::init()?;
-        let app = adw::Application::builder()
-            .application_id("dev.titanmaru.Cavatina.LifecycleTest")
-            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-
-        let test_result: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
-        let result_slot = Rc::clone(&test_result);
-        app.connect_activate(move |app| {
-            let outcome: Result<(), String> = (|| {
-                let config = Rc::new(RefCell::new(Config {
-                    adblock_enabled: false,
-                    adblock_list_urls: Vec::new(),
-                    ..Config::default()
-                }));
-                let storage = Rc::new(Storage::open_in_memory().map_err(|e| e.to_string())?);
-                let coord = Rc::new(SessionCoordinator::new(Rc::clone(&storage)));
-
-                // Warm up WebKit/GTK one-time caches with one Normal + one Private cycle.
-                for mode in [WindowMode::Normal, WindowMode::Private] {
-                    let (win, opener) = build_window_with_startup(
-                        app,
-                        Rc::clone(&config),
-                        Rc::clone(&storage),
-                        Rc::clone(&coord),
-                        mode,
-                        WindowStartup::Fresh,
-                    );
-                    win.present();
-                    drain_main_context(4);
-                    win.close();
-                    win.destroy();
-                    drop(opener);
-                    drop(win);
-                    drain_main_context(6);
-                }
-
-                let rss_baseline = read_vm_rss_kib().unwrap_or(0);
-                let mut leaked_normal = 0usize;
-                let mut leaked_private = 0usize;
-
-                for i in 0..10 {
-                    let (win_n, opener_n) = build_window_with_startup(
-                        app,
-                        Rc::clone(&config),
-                        Rc::clone(&storage),
-                        Rc::clone(&coord),
-                        WindowMode::Normal,
-                        WindowStartup::Fresh,
-                    );
-                    let destroyed_n = Rc::new(Cell::new(false));
-                    {
-                        let destroyed_n = Rc::clone(&destroyed_n);
-                        win_n.connect_destroy(move |_| destroyed_n.set(true));
-                    }
-                    let weak_n = win_n.downgrade();
-                    win_n.present();
-                    drain_main_context(3);
-                    win_n.close();
-                    win_n.destroy();
-                    drop(opener_n);
-                    drop(win_n);
-                    drain_main_context(6);
-                    if !destroyed_n.get() {
-                        return Err(format!("normal cycle {i} did not emit destroy"));
-                    }
-                    if weak_n.upgrade().is_some() {
-                        leaked_normal += 1;
-                    }
-
-                    let (win_p, opener_p) = build_window_with_startup(
-                        app,
-                        Rc::clone(&config),
-                        Rc::clone(&storage),
-                        Rc::clone(&coord),
-                        WindowMode::Private,
-                        WindowStartup::Fresh,
-                    );
-                    let destroyed_p = Rc::new(Cell::new(false));
-                    {
-                        let destroyed_p = Rc::clone(&destroyed_p);
-                        win_p.connect_destroy(move |_| destroyed_p.set(true));
-                    }
-                    let weak_p = win_p.downgrade();
-                    win_p.present();
-                    drain_main_context(3);
-                    win_p.close();
-                    win_p.destroy();
-                    drop(opener_p);
-                    drop(win_p);
-                    drain_main_context(6);
-                    if !destroyed_p.get() {
-                        return Err(format!("private cycle {i} did not emit destroy"));
-                    }
-                    if weak_p.upgrade().is_some() {
-                        leaked_private += 1;
-                    }
-                }
-
-                let rss_after = read_vm_rss_kib().unwrap_or(0);
-                eprintln!(
-                    "LIFECYCLE_MEASURE: cycles=10x(normal+private) baseline_rss_kib={rss_baseline} after_rss_kib={rss_after} delta_kib={} leaked_normal={leaked_normal} leaked_private={leaked_private}",
-                    rss_after.saturating_sub(rss_baseline)
-                );
-
-                if leaked_normal != 0 {
-                    return Err(format!("leaked {leaked_normal} closed Normal windows"));
-                }
-                if leaked_private != 0 {
-                    return Err(format!("leaked {leaked_private} closed Private windows"));
-                }
-                if coord.has_live_normal_window() {
-                    return Err("SessionCoordinator still reported a live normal window".into());
-                }
-                if coord.normal_downloads().live_registered_count() != 0 {
-                    return Err("NormalDownloadRouter still had registered windows".into());
-                }
-                Ok(())
-            })();
-            *result_slot.borrow_mut() = Some(outcome);
-            app.quit();
-        });
-
-        let _ = app.run_with_args::<&str>(&[]);
-        match test_result.borrow_mut().take() {
-            Some(Ok(())) => Ok(()),
-            Some(Err(msg)) => Err(msg.into()),
-            None => Err("GTK lifecycle test activate handler did not run".into()),
-        }
     }
 }
