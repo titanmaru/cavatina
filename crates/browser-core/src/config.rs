@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Internal speed-dial page URL used as the default homepage.
 pub const SPEED_DIAL_URL: &str = "cavatina://speeddial";
@@ -105,13 +109,92 @@ impl Config {
         Ok(config)
     }
 
-    /// Serializes configuration as pretty TOML and writes it to `path`, creating parent directories as needed.
+    /// Serializes configuration as pretty TOML and atomically replaces `path`,
+    /// preserving restrictive (`0600`) permissions and protecting any existing valid
+    /// configuration file from interrupted or failed writes.
     pub fn save(&self, path: &Path) -> crate::Result<()> {
         ensure_private_parent_dir(path)?;
         let encoded = toml::to_string_pretty(self)?;
-        std::fs::write(path, encoded)?;
-        set_private_file_permissions(path)?;
+        write_private_file_atomic(path, encoded.as_bytes())?;
         Ok(())
+    }
+}
+
+fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("config.toml");
+
+    let (mut file, tmp_path) = create_unique_private_temp_file(parent, file_name)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = set_private_file_permissions(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    sync_parent_dir(parent);
+    Ok(())
+}
+
+fn create_unique_private_temp_file(
+    parent: &Path,
+    base_name: &str,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{base_name}.{pid}.{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to allocate unique temporary config file",
+    ))
+}
+
+fn sync_parent_dir(parent: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
     }
 }
 
@@ -304,6 +387,62 @@ hibernation_timeout_secs = 420
 
         let file_mode = std::fs::metadata(&path)?.permissions().mode();
         assert_eq!(file_mode & 0o077, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn save_replaces_existing_config_atomically_and_leaves_no_temp_files() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+
+        let v1 = Config {
+            homepage: "https://first.example".to_owned(),
+            ..Config::default()
+        };
+        v1.save(&path)?;
+
+        let v2 = Config {
+            homepage: "https://second.example".to_owned(),
+            hibernation_timeout_secs: 300,
+            ..Config::default()
+        };
+        v2.save(&path)?;
+
+        let loaded = Config::load_or_default(&path)?;
+        assert_eq!(loaded, v2);
+
+        let leftover_tmps: Vec<String> = std::fs::read_dir(dir.path())?
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "unexpected temporary files left after atomic config save: {leftover_tmps:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_atomic_save_cleans_up_temp_file_and_does_not_corrupt_target() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        // Target path is a directory, forcing `rename` to fail after temp-file creation.
+        let target_dir = dir.path().join("config.toml");
+        std::fs::create_dir(&target_dir)?;
+
+        let res = Config::default().save(&target_dir);
+        assert!(res.is_err());
+
+        let leftover_tmps: Vec<String> = std::fs::read_dir(dir.path())?
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed atomic save leaked temporary file(s): {leftover_tmps:?}"
+        );
+        assert!(target_dir.is_dir());
         Ok(())
     }
 }

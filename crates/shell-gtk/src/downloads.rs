@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use browser_core::redact_error_for_log;
 use directories::UserDirs;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -28,11 +29,172 @@ fn is_unsafe_display_char(ch: char) -> bool {
         )
 }
 
-/// Manages browser file downloads via WebKitGTK's default [`webkit6::NetworkSession`]
-/// and exposes a compact header bar [`gtk4::MenuButton`] with a progress popover.
+type WebViewMatcher = Rc<dyn Fn(&webkit6::WebView) -> bool>;
+
+struct RegisteredDownloadWindow {
+    window_id: u64,
+    window: glib::WeakRef<adw::ApplicationWindow>,
+    ui: DownloadsUiWeak,
+    owns_webview: WebViewMatcher,
+}
+
+/// Process-wide coordinator that attaches a single `download-started` handler to
+/// WebKitGTK's shared default [`webkit6::NetworkSession`] and routes each download
+/// to exactly one live Normal window (preventing duplicate destination decisions
+/// across multiple Normal windows).
+#[derive(Clone, Default)]
+pub struct NormalDownloadRouter {
+    inner: Rc<RefCell<NormalDownloadRouterState>>,
+}
+
+#[derive(Default)]
+struct NormalDownloadRouterState {
+    attached_session: bool,
+    windows: Vec<RegisteredDownloadWindow>,
+}
+
+/// Selects the single Normal window that should own an incoming download.
+///
+/// Priority:
+/// 1. The live window whose tab (`WebView`) initiated the download.
+/// 2. The currently active (focused) live Normal window.
+/// 3. The most recently registered live Normal window.
+pub fn select_download_target_window(
+    originating_window_id: Option<u64>,
+    active_window_id: Option<u64>,
+    live_window_ids: &[u64],
+) -> Option<u64> {
+    if let Some(id) = originating_window_id
+        && live_window_ids.contains(&id)
+    {
+        return Some(id);
+    }
+    if let Some(id) = active_window_id
+        && live_window_ids.contains(&id)
+    {
+        return Some(id);
+    }
+    live_window_ids.last().copied()
+}
+
+impl NormalDownloadRouter {
+    /// Creates a new empty router.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_attached_to_default_session(&self, download_dir: PathBuf) {
+        let should_attach = {
+            let mut st = self.inner.borrow_mut();
+            if st.attached_session {
+                false
+            } else {
+                st.attached_session = true;
+                true
+            }
+        };
+        if !should_attach {
+            return;
+        }
+
+        let Some(session) = webkit6::NetworkSession::default() else {
+            self.inner.borrow_mut().attached_session = false;
+            tracing::warn!(
+                "no default WebKit NetworkSession; normal downloads will not be tracked"
+            );
+            return;
+        };
+
+        let router_weak = Rc::downgrade(&self.inner);
+        session.connect_download_started(move |_, download| {
+            let Some(inner) = router_weak.upgrade() else {
+                download.cancel();
+                return;
+            };
+            let target_ui = {
+                let mut st = inner.borrow_mut();
+                st.windows.retain(|entry| {
+                    entry.window.upgrade().is_some() && entry.ui.upgrade().is_some()
+                });
+
+                let source_view = download.web_view();
+                let originating_id = source_view.as_ref().and_then(|view| {
+                    st.windows
+                        .iter()
+                        .find(|entry| (entry.owns_webview)(view))
+                        .map(|entry| entry.window_id)
+                });
+                let active_id = st
+                    .windows
+                    .iter()
+                    .find(|entry| entry.window.upgrade().is_some_and(|w| w.is_active()))
+                    .map(|entry| entry.window_id);
+                let live_ids: Vec<u64> = st.windows.iter().map(|entry| entry.window_id).collect();
+
+                select_download_target_window(originating_id, active_id, &live_ids).and_then(
+                    |target_id| {
+                        st.windows
+                            .iter()
+                            .find(|entry| entry.window_id == target_id)
+                            .and_then(|entry| entry.ui.upgrade())
+                    },
+                )
+            };
+
+            if let Some(ui) = target_ui {
+                attach_download(&ui, download, &download_dir);
+            } else {
+                download.cancel();
+            }
+        });
+    }
+
+    fn register_window(
+        &self,
+        window_id: u64,
+        window: &adw::ApplicationWindow,
+        ui: DownloadsUiWeak,
+        owns_webview: WebViewMatcher,
+        download_dir: PathBuf,
+    ) {
+        self.ensure_attached_to_default_session(download_dir);
+        let mut st = self.inner.borrow_mut();
+        st.windows
+            .retain(|entry| entry.window_id != window_id && entry.window.upgrade().is_some());
+        st.windows.push(RegisteredDownloadWindow {
+            window_id,
+            window: window.downgrade(),
+            ui,
+            owns_webview,
+        });
+    }
+
+    /// Removes a closing/destroyed Normal window from download routing immediately.
+    pub fn unregister_window(&self, window_id: u64) {
+        self.inner
+            .borrow_mut()
+            .windows
+            .retain(|entry| entry.window_id != window_id && entry.window.upgrade().is_some());
+    }
+
+    pub(crate) fn live_registered_count(&self) -> usize {
+        self.inner.borrow().windows.len()
+    }
+}
+
+struct PrivateSessionHook {
+    session: glib::WeakRef<webkit6::NetworkSession>,
+    handler_id: RefCell<Option<glib::SignalHandlerId>>,
+}
+
+/// Manages browser file downloads and exposes a compact header bar [`gtk4::MenuButton`]
+/// with a progress popover.
 #[derive(Clone)]
 pub struct DownloadsManager {
     button: gtk4::MenuButton,
+    entries: Rc<RefCell<Vec<DownloadEntry>>>,
+    normal_registration: Option<(NormalDownloadRouter, u64)>,
+    private_hook: Option<Rc<PrivateSessionHook>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +208,7 @@ enum DownloadStatus {
 struct DownloadEntry {
     row: gtk4::Box,
     status: Rc<Cell<DownloadStatus>>,
+    download: glib::WeakRef<webkit6::Download>,
 }
 
 #[derive(Clone)]
@@ -129,123 +292,180 @@ impl DownloadsUiWeak {
 }
 
 impl DownloadsManager {
-    /// Creates the Downloads button + popover and hooks the given [`webkit6::NetworkSession`]
-    /// (or `NetworkSession::default()` when `None`) for `download-started`.
-    pub fn new(
+    /// Creates a Downloads manager for a Normal window routed through the process-wide
+    /// [`NormalDownloadRouter`] so multiple Normal windows never duplicate download handling.
+    pub fn new_normal(
         parent_window: &adw::ApplicationWindow,
-        network_session: Option<&webkit6::NetworkSession>,
+        window_id: u64,
+        router: &NormalDownloadRouter,
+        owns_webview: WebViewMatcher,
     ) -> Self {
-        let button = gtk4::MenuButton::new();
-        button.set_icon_name("folder-download-symbolic");
-        button.add_css_class("flat");
-        button.set_visible(false);
-        button.set_tooltip_text(Some("Downloads"));
-
-        let popover = gtk4::Popover::new();
-        popover.add_css_class("cavatina-downloads-popover");
-        popover.set_width_request(320);
-
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        root_box.set_margin_top(10);
-        root_box.set_margin_bottom(10);
-        root_box.set_margin_start(10);
-        root_box.set_margin_end(10);
-
-        let header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let title_label = gtk4::Label::new(Some("Downloads"));
-        title_label.set_xalign(0.0);
-        title_label.set_hexpand(true);
-        title_label.add_css_class("heading");
-
-        let clear_btn = gtk4::Button::with_label("Clear");
-        clear_btn.add_css_class("flat");
-        clear_btn.set_tooltip_text(Some("Clear finished downloads"));
-        clear_btn.set_sensitive(false);
-
-        header_row.append(&title_label);
-        header_row.append(&clear_btn);
-        root_box.append(&header_row);
-
-        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        let empty_label = gtk4::Label::new(Some("No downloads yet"));
-        empty_label.add_css_class("dim-label");
-        empty_label.set_margin_top(18);
-        empty_label.set_margin_bottom(18);
-        list_box.append(&empty_label);
-
-        let scrolled = gtk4::ScrolledWindow::new();
-        scrolled.set_max_content_height(300);
-        scrolled.set_propagate_natural_height(true);
-        scrolled.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        scrolled.set_child(Some(&list_box));
-        root_box.append(&scrolled);
-
-        popover.set_child(Some(&root_box));
-        button.set_popover(Some(&popover));
-
-        let entries = Rc::new(RefCell::new(Vec::new()));
-        let ui = DownloadsUi {
-            button: button.clone(),
-            popover,
-            list_box,
-            empty_label,
-            clear_btn: clear_btn.clone(),
+        let (button, ui) = build_downloads_chrome(parent_window);
+        let download_dir = resolve_downloads_dir();
+        let entries = Rc::clone(&ui.entries);
+        router.register_window(
+            window_id,
+            parent_window,
+            ui.downgrade(),
+            owns_webview,
+            download_dir,
+        );
+        Self {
+            button,
             entries,
-            parent_weak: parent_window.downgrade(),
-        };
+            normal_registration: Some((router.clone(), window_id)),
+            private_hook: None,
+        }
+    }
 
-        let ui_for_clear = ui.downgrade();
-        let entries_strong = Rc::clone(&ui.entries);
-        clear_btn.connect_clicked(move |_| {
-            let _keep_entries_alive = &entries_strong;
-            let Some(ui) = ui_for_clear.upgrade() else {
+    /// Creates an isolated Downloads manager attached solely to a Private window's
+    /// ephemeral [`webkit6::NetworkSession`].
+    pub fn new_private(
+        parent_window: &adw::ApplicationWindow,
+        ephemeral_session: &webkit6::NetworkSession,
+    ) -> Self {
+        let (button, ui) = build_downloads_chrome(parent_window);
+        let download_dir = resolve_downloads_dir();
+        let entries = Rc::clone(&ui.entries);
+        let ui_weak = ui.downgrade();
+        let handler_id = ephemeral_session.connect_download_started(move |_, download| {
+            let Some(ui) = ui_weak.upgrade() else {
+                download.cancel();
                 return;
             };
-            {
-                let mut entries = ui.entries.borrow_mut();
-                entries.retain(|entry| {
-                    if entry.status.get() == DownloadStatus::Active {
-                        true
-                    } else {
-                        if entry.row.parent().is_some() {
-                            ui.list_box.remove(&entry.row);
-                        }
-                        false
-                    }
-                });
-            }
-            ui.refresh_chrome();
+            attach_download(&ui, download, &download_dir);
         });
-
-        let download_dir = resolve_downloads_dir();
-        let target_session = network_session
-            .cloned()
-            .or_else(webkit6::NetworkSession::default);
-        if let Some(session) = target_session {
-            let ui_weak = ui.downgrade();
-            session.connect_download_started(move |_, download| {
-                let Some(ui) = ui_weak.upgrade() else {
-                    return;
-                };
-                attach_download(&ui, download, &download_dir);
-            });
-        } else {
-            tracing::warn!("no WebKit NetworkSession; downloads will not be tracked");
+        Self {
+            button,
+            entries,
+            normal_registration: None,
+            private_hook: Some(Rc::new(PrivateSessionHook {
+                session: ephemeral_session.downgrade(),
+                handler_id: RefCell::new(Some(handler_id)),
+            })),
         }
+    }
 
-        Self { button }
+    /// Cleans up download routing and signal handlers when the owning window closes.
+    ///
+    /// - Normal windows unregister from [`NormalDownloadRouter`] while allowing any
+    ///   already-decided background download to finish cleanly without UI panics.
+    /// - Private windows disconnect their ephemeral session handler and cancel any
+    ///   in-flight private downloads so closing a Private window leaves no background transfer.
+    pub fn cleanup_on_window_close(&self) {
+        if let Some((router, window_id)) = &self.normal_registration {
+            router.unregister_window(*window_id);
+        }
+        if let Some(hook) = &self.private_hook {
+            if let (Some(session), Some(id)) =
+                (hook.session.upgrade(), hook.handler_id.borrow_mut().take())
+            {
+                session.disconnect(id);
+            }
+            let active_downloads: Vec<webkit6::Download> = self
+                .entries
+                .borrow()
+                .iter()
+                .filter(|entry| entry.status.get() == DownloadStatus::Active)
+                .filter_map(|entry| entry.download.upgrade())
+                .collect();
+            for dl in active_downloads {
+                dl.cancel();
+            }
+        }
+        self.entries.borrow_mut().clear();
     }
 
     /// Returns the compact header bar `MenuButton` (with `folder-download-symbolic`).
     pub fn button(&self) -> &gtk4::MenuButton {
         &self.button
     }
+}
 
-    /// Reveals the downloads button (if hidden) and opens its popover.
-    pub fn popup(&self) {
-        self.button.set_visible(true);
-        self.button.popup();
-    }
+fn build_downloads_chrome(
+    parent_window: &adw::ApplicationWindow,
+) -> (gtk4::MenuButton, DownloadsUi) {
+    let button = gtk4::MenuButton::new();
+    button.set_icon_name("folder-download-symbolic");
+    button.add_css_class("flat");
+    button.set_visible(false);
+    button.set_tooltip_text(Some("Downloads"));
+
+    let popover = gtk4::Popover::new();
+    popover.add_css_class("cavatina-downloads-popover");
+    popover.set_width_request(320);
+
+    let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    root_box.set_margin_top(10);
+    root_box.set_margin_bottom(10);
+    root_box.set_margin_start(10);
+    root_box.set_margin_end(10);
+
+    let header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let title_label = gtk4::Label::new(Some("Downloads"));
+    title_label.set_xalign(0.0);
+    title_label.set_hexpand(true);
+    title_label.add_css_class("heading");
+
+    let clear_btn = gtk4::Button::with_label("Clear");
+    clear_btn.add_css_class("flat");
+    clear_btn.set_tooltip_text(Some("Clear finished downloads"));
+    clear_btn.set_sensitive(false);
+
+    header_row.append(&title_label);
+    header_row.append(&clear_btn);
+    root_box.append(&header_row);
+
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let empty_label = gtk4::Label::new(Some("No downloads yet"));
+    empty_label.add_css_class("dim-label");
+    empty_label.set_margin_top(18);
+    empty_label.set_margin_bottom(18);
+    list_box.append(&empty_label);
+
+    let scrolled = gtk4::ScrolledWindow::new();
+    scrolled.set_max_content_height(300);
+    scrolled.set_propagate_natural_height(true);
+    scrolled.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scrolled.set_child(Some(&list_box));
+    root_box.append(&scrolled);
+
+    popover.set_child(Some(&root_box));
+    button.set_popover(Some(&popover));
+
+    let entries = Rc::new(RefCell::new(Vec::new()));
+    let ui = DownloadsUi {
+        button: button.clone(),
+        popover,
+        list_box,
+        empty_label,
+        clear_btn: clear_btn.clone(),
+        entries,
+        parent_weak: parent_window.downgrade(),
+    };
+
+    let ui_for_clear = ui.downgrade();
+    clear_btn.connect_clicked(move |_| {
+        let Some(ui) = ui_for_clear.upgrade() else {
+            return;
+        };
+        {
+            let mut entries = ui.entries.borrow_mut();
+            entries.retain(|entry| {
+                if entry.status.get() == DownloadStatus::Active {
+                    true
+                } else {
+                    if entry.row.parent().is_some() {
+                        ui.list_box.remove(&entry.row);
+                    }
+                    false
+                }
+            });
+        }
+        ui.refresh_chrome();
+    });
+
+    (button, ui)
 }
 
 /// Sanitizes a server-suggested download filename to prevent path traversal,
@@ -553,6 +773,7 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
     ui.entries.borrow_mut().push(DownloadEntry {
         row,
         status: Rc::clone(&status),
+        download: dl.downgrade(),
     });
     ui.refresh_chrome();
 
@@ -575,7 +796,8 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
         let parent = parent_weak.upgrade();
         launcher.open_containing_folder(parent.as_ref(), gtk4::gio::Cancellable::NONE, |res| {
             if let Err(err) = res {
-                tracing::warn!(%err, "failed to open containing folder");
+                let safe_err = redact_error_for_log(&err.to_string(), false);
+                tracing::warn!(err = %safe_err, "failed to open containing folder");
             }
         });
     });
@@ -685,6 +907,35 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn select_download_target_window_routes_to_single_predictable_window() {
+        // 1. Originating window takes priority even when another window is active.
+        assert_eq!(
+            select_download_target_window(Some(1), Some(2), &[1, 2]),
+            Some(1)
+        );
+        // 2. If originating window closed, fall back to active window.
+        assert_eq!(
+            select_download_target_window(Some(1), Some(2), &[2, 3]),
+            Some(2)
+        );
+        // 3. If neither originating nor active is known/live, fall back to most recent live window.
+        assert_eq!(
+            select_download_target_window(None, None, &[10, 20]),
+            Some(20)
+        );
+        // 4. When no live normal windows remain, return None (download gets cancelled).
+        assert_eq!(select_download_target_window(Some(1), Some(2), &[]), None);
+    }
+
+    #[test]
+    fn normal_download_router_starts_empty_and_unregister_is_idempotent() {
+        let router = NormalDownloadRouter::new();
+        assert_eq!(router.live_registered_count(), 0);
+        router.unregister_window(42);
+        assert_eq!(router.live_registered_count(), 0);
     }
 
     #[test]

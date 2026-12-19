@@ -11,6 +11,11 @@ repository.workspace = true
 name = "cavatina"
 path = "src/main.rs"
 
+[[test]]
+name = "gtk_lifecycle"
+path = "tests/gtk_lifecycle.rs"
+harness = false
+
 [dependencies]
 async-channel.workspace = true
 browser-core = { path = "../browser-core" }

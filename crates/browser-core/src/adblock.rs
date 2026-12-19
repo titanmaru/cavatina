@@ -1,11 +1,17 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use adblock::lists::{FilterSet, ParseOptions};
 use url::Url;
 
 use crate::CoreError;
+
+static ADBLOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const ACTIVE_GENERATION_FILE: &str = "active-generation";
 
 /// Default Adblock Plus filter lists fetched in the background to keep rules current.
 pub const DEFAULT_FILTER_LIST_URLS: &[&str] = &[
@@ -16,11 +22,17 @@ pub const DEFAULT_FILTER_LIST_URLS: &[&str] = &[
 /// Maximum number of WebKit Content Blocking rules placed into a single JSON shard.
 pub const MAX_RULES_PER_WEBKIT_SHARD: usize = 45_000;
 
+/// Maximum number of WebKit Content Blocking JSON shards permitted in a single generation.
+pub const MAX_ADBLOCK_SHARDS: usize = 32;
+
 /// Maximum number of remote filter list URLs fetched in a single refresh.
 pub const MAX_FILTER_LIST_URLS: usize = 16;
 
 /// Maximum response size accepted per remote filter list (15 MiB).
 const MAX_FILTER_LIST_BYTES: u64 = 15 * 1024 * 1024;
+
+/// Maximum combined response size across all filter lists in one refresh (32 MiB).
+const MAX_TOTAL_FILTER_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Maximum HTTP redirects followed when fetching a filter list.
 const MAX_FILTER_REDIRECTS: u32 = 5;
@@ -86,7 +98,13 @@ pub fn compile_rules_to_webkit_shards(
     }
 
     let shard_size = max_rules_per_shard.max(1);
-    let mut shards = Vec::with_capacity(cb_rules.len().div_ceil(shard_size));
+    let shard_count = cb_rules.len().div_ceil(shard_size);
+    if shard_count > MAX_ADBLOCK_SHARDS {
+        return Err(CoreError::InvalidState(format!(
+            "adblock filter set exceeds maximum shard limit ({MAX_ADBLOCK_SHARDS})"
+        )));
+    }
+    let mut shards = Vec::with_capacity(shard_count);
     for chunk in cb_rules.chunks(shard_size) {
         let json = serde_json::to_string(chunk).map_err(|err| {
             CoreError::InvalidState(format!(
@@ -128,8 +146,16 @@ pub fn refresh_filter_lists(filter_dir: &Path, urls: &[String]) -> crate::Result
     let agent = build_filter_http_agent();
 
     let mut all_lines = baseline_rule_lines();
+    let mut remaining_budget = MAX_TOTAL_FILTER_BYTES;
     for url in &validated_urls {
-        let body = fetch_filter_list_body(&agent, url)?;
+        let per_list_limit = remaining_budget.min(MAX_FILTER_LIST_BYTES);
+        if per_list_limit == 0 {
+            return Err(CoreError::InvalidState(
+                "remote filter lists exceeded combined size budget".into(),
+            ));
+        }
+        let body = fetch_filter_list_body(&agent, url, per_list_limit)?;
+        remaining_budget = remaining_budget.saturating_sub(body.len() as u64);
         all_lines.extend(body.lines().map(str::to_string));
     }
 
@@ -138,7 +164,11 @@ pub fn refresh_filter_lists(filter_dir: &Path, urls: &[String]) -> crate::Result
     Ok(shards)
 }
 
-fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Result<String> {
+fn fetch_filter_list_body(
+    agent: &ureq::Agent,
+    initial_url: &Url,
+    max_bytes: u64,
+) -> crate::Result<String> {
     let mut current = initial_url.clone();
 
     for hop in 0..=MAX_FILTER_REDIRECTS {
@@ -175,7 +205,7 @@ fn fetch_filter_list_body(agent: &ureq::Agent, initial_url: &Url) -> crate::Resu
         return response
             .body_mut()
             .with_config()
-            .limit(MAX_FILTER_LIST_BYTES)
+            .limit(max_bytes)
             .read_to_string()
             .map_err(|err| {
                 let safe_url = crate::redact::redact_uri_for_log(current.as_str(), false);
@@ -293,9 +323,82 @@ fn list_shard_files(filter_dir: &Path) -> crate::Result<Vec<(usize, PathBuf)>> {
     Ok(indexed)
 }
 
+fn parse_generation_manifest(raw: &str) -> Option<(u64, usize)> {
+    let mut parts = raw.split_whitespace();
+    let gen_id = parts.next()?.parse::<u64>().ok()?;
+    let shard_count = parts.next()?.parse::<usize>().ok()?;
+    if parts.next().is_some() || gen_id == 0 || shard_count == 0 || shard_count > MAX_ADBLOCK_SHARDS
+    {
+        return None;
+    }
+    Some((gen_id, shard_count))
+}
+
+fn read_active_generation(filter_dir: &Path) -> Option<(u64, usize)> {
+    let raw = fs::read_to_string(filter_dir.join(ACTIVE_GENERATION_FILE)).ok()?;
+    parse_generation_manifest(&raw)
+}
+
+fn generation_dir(filter_dir: &Path, gen_id: u64) -> PathBuf {
+    filter_dir.join(format!("gen-{gen_id}"))
+}
+
+fn parse_generation_dir_id(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("gen-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn prune_inactive_generations(filter_dir: &Path, keep_gen: u64) {
+    let Ok(entries) = fs::read_dir(filter_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(gen_id) = parse_generation_dir_id(name) {
+            if gen_id != keep_gen && path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            }
+        } else if parse_shard_index(name).is_some() && path.is_file() {
+            // Clean up legacy flat shard files once a versioned generation is active.
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 fn read_cached_shards(filter_dir: &Path) -> crate::Result<Option<Vec<String>>> {
+    if !filter_dir.is_dir() {
+        return Ok(None);
+    }
+
+    if let Some((gen_id, expected_count)) = read_active_generation(filter_dir) {
+        let dir = generation_dir(filter_dir, gen_id);
+        let mut shards = Vec::with_capacity(expected_count);
+        let mut complete = true;
+        for index in 0..expected_count {
+            let path = dir.join(format!("shard-{index}.json"));
+            match fs::read_to_string(&path) {
+                Ok(content) if !content.trim().is_empty() => shards.push(content),
+                _ => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete && shards.len() == expected_count {
+            return Ok(Some(shards));
+        }
+        return Ok(None);
+    }
+
+    // Legacy flat shard fallback for profiles created before generation manifests.
     let files = list_shard_files(filter_dir)?;
-    if files.is_empty() {
+    if files.is_empty() || files.len() > MAX_ADBLOCK_SHARDS {
         return Ok(None);
     }
 
@@ -315,20 +418,112 @@ fn read_cached_shards(filter_dir: &Path) -> crate::Result<Option<Vec<String>>> {
 }
 
 fn persist_shards(filter_dir: &Path, shards: &[String]) -> crate::Result<()> {
-    ensure_private_dir(filter_dir)?;
-
-    for (index, shard) in shards.iter().enumerate() {
-        let final_path = filter_dir.join(format!("shard-{index}.json"));
-        let tmp_path = filter_dir.join(format!(".shard-{index}.json.tmp"));
-        fs::write(&tmp_path, shard)?;
-        set_private_file_permissions(&tmp_path)?;
-        fs::rename(&tmp_path, &final_path)?;
+    if shards.is_empty() {
+        return Err(CoreError::InvalidState(
+            "cannot persist empty adblock shard generation".into(),
+        ));
+    }
+    if shards.len() > MAX_ADBLOCK_SHARDS {
+        return Err(CoreError::InvalidState(format!(
+            "adblock shard generation exceeds maximum shard limit ({MAX_ADBLOCK_SHARDS})"
+        )));
     }
 
-    for (index, stale_path) in list_shard_files(filter_dir)? {
-        if index >= shards.len() {
-            fs::remove_file(stale_path)?;
+    ensure_private_dir(filter_dir)?;
+    let next_gen = read_active_generation(filter_dir)
+        .map_or(1, |(current, _)| current.saturating_add(1).max(1));
+    let next_dir = generation_dir(filter_dir, next_gen);
+    if next_dir.exists() {
+        let _ = fs::remove_dir_all(&next_dir);
+    }
+    ensure_private_dir(&next_dir)?;
+
+    let stage_res = (|| -> std::io::Result<()> {
+        for (index, shard) in shards.iter().enumerate() {
+            let final_path = next_dir.join(format!("shard-{index}.json"));
+            write_private_atomic(&final_path, shard.as_bytes())?;
         }
+        Ok(())
+    })();
+
+    if let Err(err) = stage_res {
+        let _ = fs::remove_dir_all(&next_dir);
+        return Err(err.into());
+    }
+
+    let manifest = format!("{next_gen} {}\n", shards.len());
+    if let Err(err) = write_private_atomic(
+        &filter_dir.join(ACTIVE_GENERATION_FILE),
+        manifest.as_bytes(),
+    ) {
+        let _ = fs::remove_dir_all(&next_dir);
+        return Err(err.into());
+    }
+
+    prune_inactive_generations(filter_dir, next_gen);
+    Ok(())
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shard");
+    let pid = std::process::id();
+
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = ADBLOCK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{base}.{pid}.{seq}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((file, tmp_path));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let Some((mut file, tmp_path)) = opened else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "unable to allocate temporary adblock cache file",
+        ));
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = set_private_file_permissions(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     Ok(())
@@ -424,7 +619,10 @@ mod tests {
         let built = load_or_build_webkit_shards(&filter_dir)?;
         assert!(!built.is_empty());
 
-        let shard0 = filter_dir.join("shard-0.json");
+        let manifest = filter_dir.join(ACTIVE_GENERATION_FILE);
+        let gen1_dir = generation_dir(&filter_dir, 1);
+        let shard0 = gen1_dir.join("shard-0.json");
+        assert!(manifest.exists());
         assert!(shard0.exists());
 
         #[cfg(unix)]
@@ -432,22 +630,31 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let dir_mode = fs::metadata(&filter_dir)?.permissions().mode();
             assert_eq!(dir_mode & 0o077, 0);
+            let gen_mode = fs::metadata(&gen1_dir)?.permissions().mode();
+            assert_eq!(gen_mode & 0o077, 0);
             let file_mode = fs::metadata(&shard0)?.permissions().mode();
             assert_eq!(file_mode & 0o077, 0);
+            let manifest_mode = fs::metadata(&manifest)?.permissions().mode();
+            assert_eq!(manifest_mode & 0o077, 0);
         }
 
-        let custom_shard_0 = r#"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#;
-        let custom_shard_2 = r#"[{"trigger":{"url-filter":"a"},"action":{"type":"block"}}]"#;
-        let custom_shard_10 = r#"[{"trigger":{"url-filter":"b"},"action":{"type":"block"}}]"#;
-        fs::write(&shard0, custom_shard_0)?;
-        fs::write(filter_dir.join("shard-10.json"), custom_shard_10)?;
-        fs::write(filter_dir.join("shard-2.json"), custom_shard_2)?;
+        let custom_shards = vec![
+            r#"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#.to_owned(),
+            r#"[{"trigger":{"url-filter":"a"},"action":{"type":"block"}}]"#.to_owned(),
+            r#"[{"trigger":{"url-filter":"b"},"action":{"type":"block"}}]"#.to_owned(),
+        ];
+        persist_shards(&filter_dir, &custom_shards)?;
 
         let reloaded = load_or_build_webkit_shards(&filter_dir)?;
-        assert_eq!(
-            reloaded,
-            vec![custom_shard_0, custom_shard_2, custom_shard_10]
-        );
+        assert_eq!(reloaded, custom_shards);
+
+        // Legacy flat `shard-*.json` cache without `active-generation` still loads in numeric order.
+        let legacy_dir = tmp.path().join("legacy");
+        fs::create_dir_all(&legacy_dir)?;
+        fs::write(legacy_dir.join("shard-0.json"), &custom_shards[0])?;
+        fs::write(legacy_dir.join("shard-10.json"), &custom_shards[2])?;
+        fs::write(legacy_dir.join("shard-2.json"), &custom_shards[1])?;
+        assert_eq!(load_or_build_webkit_shards(&legacy_dir)?, custom_shards);
         Ok(())
     }
 
@@ -588,6 +795,73 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn persist_shards_uses_atomic_generations_and_recovers_from_interrupted_updates() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let gen1 = vec![
+            "[{\"gen\":1,\"idx\":0}]".to_owned(),
+            "[{\"gen\":1,\"idx\":1}]".to_owned(),
+        ];
+        persist_shards(dir.path(), &gen1)?;
+
+        assert_eq!(read_active_generation(dir.path()), Some((1, 2)));
+        assert_eq!(read_cached_shards(dir.path())?, Some(gen1.clone()));
+
+        // Simulate an interrupted update that partially wrote gen-2 before crashing
+        // without flipping `active-generation`.
+        let orphan_dir = generation_dir(dir.path(), 2);
+        fs::create_dir_all(&orphan_dir)?;
+        fs::write(orphan_dir.join("shard-0.json"), "[{\"partial\":true}]")?;
+
+        // Reading must still serve complete gen-1 without deleting the staged/orphan gen-2 dir
+        // (only the writer prunes inactive generations after flipping `active-generation`).
+        assert_eq!(read_cached_shards(dir.path())?, Some(gen1));
+        assert!(orphan_dir.exists());
+
+        // Persisting a new complete generation replaces gen-2 cleanly and prunes gen-1.
+        let gen2 = vec!["[{\"gen\":2,\"idx\":0}]".to_owned()];
+        persist_shards(dir.path(), &gen2)?;
+        assert_eq!(read_active_generation(dir.path()), Some((2, 1)));
+        assert_eq!(read_cached_shards(dir.path())?, Some(gen2));
+        assert!(!generation_dir(dir.path(), 1).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn shard_limit_enforces_32_allows_rejects_33_and_rejects_excessive_manifest_count() -> TestResult
+    {
+        assert_eq!(parse_generation_manifest("1 32\n"), Some((1, 32)));
+        assert_eq!(parse_generation_manifest("1 33\n"), None);
+        assert_eq!(parse_generation_manifest("1 999999999\n"), None);
+
+        let dir = tempfile::tempdir()?;
+        let gen1: Vec<String> = (0..MAX_ADBLOCK_SHARDS)
+            .map(|i| format!("[{{\"gen\":1,\"idx\":{i}}}]"))
+            .collect();
+        persist_shards(dir.path(), &gen1)?;
+        assert_eq!(read_active_generation(dir.path()), Some((1, 32)));
+        assert_eq!(read_cached_shards(dir.path())?, Some(gen1.clone()));
+
+        let oversized: Vec<String> = (0..=MAX_ADBLOCK_SHARDS)
+            .map(|i| format!("[{{\"gen\":2,\"idx\":{i}}}]"))
+            .collect();
+        assert!(persist_shards(dir.path(), &oversized).is_err());
+        assert_eq!(read_active_generation(dir.path()), Some((1, 32)));
+        assert_eq!(read_cached_shards(dir.path())?, Some(gen1));
+        assert!(!generation_dir(dir.path(), 2).exists());
+
+        // Excessive count in manifest must be rejected before allocation.
+        let corrupt_dir = tempfile::tempdir()?;
+        fs::write(
+            corrupt_dir.path().join(ACTIVE_GENERATION_FILE),
+            "9 999999999\n",
+        )?;
+        assert_eq!(read_active_generation(corrupt_dir.path()), None);
+        assert_eq!(read_cached_shards(corrupt_dir.path())?, None);
         Ok(())
     }
 }

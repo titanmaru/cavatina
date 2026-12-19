@@ -1,11 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::adblock_ui::{AdblockManager, extract_adblock_host};
 use crate::bookmarks_ui::BookmarkButton;
-use crate::downloads::DownloadsManager;
+use crate::downloads::{DownloadsManager, NormalDownloadRouter};
 use crate::find_bar::FindBar;
 use crate::hover_pill::HoverUrlPill;
 use crate::omnibox_popup::OmniboxAutocomplete;
@@ -72,17 +72,19 @@ pub fn is_allowed_external_open_uri(uri: &str) -> bool {
 struct NormalWindowRecord {
     id: u64,
     window: gtk4::glib::WeakRef<adw::ApplicationWindow>,
-    state: Rc<RefCell<BrowserState>>,
+    state: Weak<RefCell<BrowserState>>,
     opener: WindowUrlOpener,
 }
 
 type RecoveryDismissHook = Rc<dyn Fn()>;
+type NavCallbackSlot = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
 
-/// Coordinates multi-window session snapshots, crash recovery state, and shared
-/// adblock filters across all browser windows in this process.
+/// Coordinates multi-window session snapshots, crash recovery state, shared
+/// normal-session download routing, and adblock filters across all browser windows.
 pub struct SessionCoordinator {
     storage: Rc<Storage>,
     adblock: RefCell<Option<AdblockManager>>,
+    normal_downloads: NormalDownloadRouter,
     startup_state: RefCell<Option<StartupSessionState>>,
     normal_windows: RefCell<Vec<NormalWindowRecord>>,
     next_window_id: Cell<u64>,
@@ -99,6 +101,7 @@ impl SessionCoordinator {
         Self {
             storage,
             adblock: RefCell::new(None),
+            normal_downloads: NormalDownloadRouter::new(),
             startup_state: RefCell::new(None),
             normal_windows: RefCell::new(Vec::new()),
             next_window_id: Cell::new(1),
@@ -108,6 +111,10 @@ impl SessionCoordinator {
             session_persistence_paused_after_clear: Cell::new(false),
             shutting_down: Cell::new(false),
         }
+    }
+
+    fn normal_downloads(&self) -> &NormalDownloadRouter {
+        &self.normal_downloads
     }
 
     /// Runs once on primary `GApplication::startup`: promotes the prior live session
@@ -205,21 +212,31 @@ impl SessionCoordinator {
         manager
     }
 
-    fn register_normal_window(
+    fn allocate_normal_window_id(&self) -> u64 {
+        let id = self.next_window_id.get();
+        self.next_window_id.set(id.saturating_add(1));
+        id
+    }
+
+    fn register_normal_window_with_id(
         &self,
+        id: u64,
         window: &adw::ApplicationWindow,
         state: &Rc<RefCell<BrowserState>>,
         opener: WindowUrlOpener,
-    ) -> u64 {
-        let id = self.next_window_id.get();
-        self.next_window_id.set(id.saturating_add(1));
+    ) {
         self.normal_windows.borrow_mut().push(NormalWindowRecord {
             id,
             window: window.downgrade(),
-            state: Rc::clone(state),
+            state: Rc::downgrade(state),
             opener,
         });
-        id
+    }
+
+    fn unregister_normal_window(&self, window_id: u64) {
+        self.normal_windows
+            .borrow_mut()
+            .retain(|rec| rec.id != window_id && rec.window.upgrade().is_some());
     }
 
     /// Returns `true` if at least one live Normal window is currently open.
@@ -285,10 +302,10 @@ impl SessionCoordinator {
     fn save_normal_windows_snapshot(&self) {
         let live_records: Vec<(adw::ApplicationWindow, Rc<RefCell<BrowserState>>)> = {
             let mut records = self.normal_windows.borrow_mut();
-            records.retain(|rec| rec.window.upgrade().is_some());
+            records.retain(|rec| rec.window.upgrade().is_some() && rec.state.upgrade().is_some());
             records
                 .iter()
-                .filter_map(|rec| Some((rec.window.upgrade()?, Rc::clone(&rec.state))))
+                .filter_map(|rec| Some((rec.window.upgrade()?, rec.state.upgrade()?)))
                 .collect()
         };
 
@@ -414,9 +431,31 @@ enum WindowStartup {
 }
 
 #[derive(Clone)]
+struct WindowWeak {
+    state: Weak<RefCell<BrowserState>>,
+    ui: Weak<UiRefs>,
+}
+
+impl WindowWeak {
+    fn new(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) -> Self {
+        Self {
+            state: Rc::downgrade(state),
+            ui: Rc::downgrade(ui),
+        }
+    }
+
+    fn upgrade(&self) -> Option<(Rc<RefCell<BrowserState>>, Rc<UiRefs>)> {
+        Some((self.state.upgrade()?, self.ui.upgrade()?))
+    }
+
+    fn ui(&self) -> Option<Rc<UiRefs>> {
+        self.ui.upgrade()
+    }
+}
+
 struct UiRefs {
     app: adw::Application,
-    window: adw::ApplicationWindow,
+    window: gtk4::glib::WeakRef<adw::ApplicationWindow>,
     tab_view: adw::TabView,
     overview: adw::TabOverview,
     split_view: adw::OverlaySplitView,
@@ -635,7 +674,6 @@ fn build_window_with_startup(
     omnibox.add_css_class("cavatina-omnibox");
 
     let adblock = session_coord.get_or_init_adblock(&config.borrow());
-    let downloads = DownloadsManager::new(&window, network_session.as_ref());
     let hover_pill = HoverUrlPill::new();
     let permission_bar = PermissionBar::new();
 
@@ -645,12 +683,50 @@ fn build_window_with_startup(
         page_to_tab: HashMap::new(),
     }));
 
+    let normal_window_id = if !is_private {
+        Some(session_coord.allocate_normal_window_id())
+    } else {
+        None
+    };
+
+    let downloads = if let Some(win_id) = normal_window_id {
+        let state_weak = Rc::downgrade(&state);
+        let owns_webview = Rc::new(move |view: &webkit6::WebView| {
+            let Some(state) = state_weak.upgrade() else {
+                return false;
+            };
+            let Ok(st) = state.try_borrow() else {
+                return false;
+            };
+            st.pages.values().any(|entry| {
+                entry
+                    .webview
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|existing| existing == view)
+            })
+        });
+        DownloadsManager::new_normal(
+            &window,
+            win_id,
+            session_coord.normal_downloads(),
+            owns_webview,
+        )
+    } else if let Some(ref ephemeral) = network_session {
+        DownloadsManager::new_private(&window, ephemeral)
+    } else {
+        let fallback = webkit6::NetworkSession::new_ephemeral();
+        DownloadsManager::new_private(&window, &fallback)
+    };
+
     let find_bar = {
-        let state_for_find = Rc::clone(&state);
-        let tab_view_for_find = tab_view.clone();
+        let state_weak = Rc::downgrade(&state);
+        let tab_view_weak = tab_view.downgrade();
         FindBar::new(Rc::new(move || {
-            let page = tab_view_for_find.selected_page()?;
-            let st = state_for_find.borrow();
+            let tab_view = tab_view_weak.upgrade()?;
+            let state = state_weak.upgrade()?;
+            let page = tab_view.selected_page()?;
+            let st = state.borrow();
             let tab_id = st.page_to_tab.get(&page)?;
             st.pages
                 .get(tab_id)
@@ -659,13 +735,15 @@ fn build_window_with_startup(
     };
 
     let bookmark_btn = {
-        let state_for_bm = Rc::clone(&state);
-        let tab_view_for_bm = tab_view.clone();
+        let state_weak = Rc::downgrade(&state);
+        let tab_view_weak = tab_view.downgrade();
         BookmarkButton::new(
             Rc::clone(&storage),
             Rc::new(move || {
-                let page = tab_view_for_bm.selected_page()?;
-                let st = state_for_bm.borrow();
+                let tab_view = tab_view_weak.upgrade()?;
+                let state = state_weak.upgrade()?;
+                let page = tab_view.selected_page()?;
+                let st = state.borrow();
                 let tab_id = *st.page_to_tab.get(&page)?;
                 let tab = st
                     .workspace_manager
@@ -800,9 +878,9 @@ fn build_window_with_startup(
         )
     };
 
-    let ui = UiRefs {
+    let ui = Rc::new(UiRefs {
         app: app.clone(),
-        window: window.clone(),
+        window: window.downgrade(),
         tab_view,
         overview,
         split_view,
@@ -825,43 +903,44 @@ fn build_window_with_startup(
         config: Rc::clone(&config),
         storage: Rc::clone(&storage),
         session_coord: Rc::clone(&session_coord),
-    };
+    });
 
     let opener = {
-        let state_for_open = Rc::clone(&state);
-        let ui_for_open = ui.clone();
+        let weak = WindowWeak::new(&state, &ui);
         WindowUrlOpener {
             open_fn: Rc::new(move |url: &str| {
-                if is_allowed_external_open_uri(url) {
-                    open_new_tab(&state_for_open, &ui_for_open, url, false);
+                if let Some((state, ui)) = weak.upgrade()
+                    && is_allowed_external_open_uri(url)
+                {
+                    open_new_tab(&state, &ui, url, false);
                 }
             }),
         }
     };
 
-    let normal_window_id = if !is_private {
-        Some(session_coord.register_normal_window(&window, &state, opener.clone()))
-    } else {
-        None
-    };
+    if let Some(win_id) = normal_window_id {
+        session_coord.register_normal_window_with_id(win_id, &window, &state, opener.clone());
+    }
 
     {
-        let state_for_panel = Rc::clone(&state);
-        let ui_for_panel = ui.clone();
+        let weak = WindowWeak::new(&state, &ui);
         *panel_open_callback.borrow_mut() = Some(Rc::new(move |url| {
-            if is_allowed_web_navigation_uri(&url) {
-                navigate_active_tab(&state_for_panel, &ui_for_panel, &url);
-                ui_for_panel.split_view.set_show_sidebar(false);
+            if let Some((state, ui)) = weak.upgrade()
+                && is_allowed_web_navigation_uri(&url)
+            {
+                navigate_active_tab(&state, &ui, &url);
+                ui.split_view.set_show_sidebar(false);
             }
         }));
     }
 
     {
-        let state_for_ac = Rc::clone(&state);
-        let ui_for_ac = ui.clone();
+        let weak = WindowWeak::new(&state, &ui);
         *ac_nav_callback.borrow_mut() = Some(Rc::new(move |url| {
-            if is_allowed_web_navigation_uri(&url) {
-                navigate_active_tab(&state_for_ac, &ui_for_ac, &url);
+            if let Some((state, ui)) = weak.upgrade()
+                && is_allowed_web_navigation_uri(&url)
+            {
+                navigate_active_tab(&state, &ui, &url);
             }
         }));
     }
@@ -871,9 +950,19 @@ fn build_window_with_startup(
     wire_nav_controls(&state, &ui, &tab_button, &new_tab_btn);
     wire_shield_popover(&state, &ui);
     wire_app_menu(&app_menu_btn, &downloads, &state, &ui);
-    wire_shortcuts(&window, &state, &ui);
-    wire_hibernation_timer(&state, &ui);
-    wire_close_persistence(&window, &ui, normal_window_id);
+    let key_controller = wire_shortcuts(&window, &state, &ui);
+    let hibernation_timer_id = wire_hibernation_timer(&state, &ui);
+    wire_window_lifecycle(
+        &window,
+        &state,
+        &ui,
+        normal_window_id,
+        downloads,
+        hibernation_timer_id,
+        key_controller,
+        panel_open_callback,
+        ac_nav_callback,
+    );
     sync_shield_button_for_uri(&ui, None);
 
     match startup {
@@ -1185,7 +1274,7 @@ fn persist_session_if_normal(_state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
 
 fn restore_window_session(
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
     win_session: WindowSession,
 ) -> bool {
     if win_session.tabs.is_empty() {
@@ -1238,7 +1327,7 @@ fn replace_recovery_tab_with_fresh_page(
     tab_id: TabId,
     entry: &TabEntry,
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
     target: &str,
     persist_after: bool,
 ) {
@@ -1277,7 +1366,7 @@ fn replace_recovery_tab_with_fresh_page(
 
 fn attach_recovery_page(
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
     snapshot: MultiWindowSessionSnapshot,
 ) {
     let tab_id = {
@@ -1315,39 +1404,42 @@ fn attach_recovery_page(
     }
 
     let dismiss_hook_id = {
-        let state = Rc::clone(state);
-        let ui_for_hook = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         let entry = entry.clone();
         ui.session_coord
             .register_recovery_dismiss_hook(Rc::new(move || {
-                replace_recovery_tab_with_fresh_page(
-                    tab_id,
-                    &entry,
-                    &state,
-                    &ui_for_hook,
-                    SPEED_DIAL_URL,
-                    false,
-                );
+                if let Some((state, ui)) = weak.upgrade() {
+                    replace_recovery_tab_with_fresh_page(
+                        tab_id,
+                        &entry,
+                        &state,
+                        &ui,
+                        SPEED_DIAL_URL,
+                        false,
+                    );
+                }
             }))
     };
     recovery_hook_id.set(Some(dismiss_hook_id));
 
     let on_restore = {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         Rc::new(move || {
-            reopen_last_session(&state, &ui);
+            if let Some((state, ui)) = weak.upgrade() {
+                reopen_last_session(&state, &ui);
+            }
         })
     };
 
     let on_start_new = {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         let entry = entry.clone();
         Rc::new(move || {
-            ui.session_coord.clear_recovery_pending();
-            let target = initial_start_url(&ui);
-            replace_recovery_tab_with_fresh_page(tab_id, &entry, &state, &ui, &target, true);
+            if let Some((state, ui)) = weak.upgrade() {
+                ui.session_coord.clear_recovery_pending();
+                let target = initial_start_url(&ui);
+                replace_recovery_tab_with_fresh_page(tab_id, &entry, &state, &ui, &target, true);
+            }
         })
     };
 
@@ -1391,7 +1483,7 @@ fn can_replace_single_blank_tab(
                 && (url == SPEED_DIAL_URL || url.strip_suffix('/') == Some(SPEED_DIAL_URL))))
 }
 
-fn reopen_last_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+fn reopen_last_session(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) {
     if ui.is_private {
         return;
     }
@@ -1435,8 +1527,10 @@ fn reopen_last_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     if let Some((old_id, old_page)) = replaceable_page
         && let Some((idx, first_win)) = windows_iter.next()
     {
-        if let (Some(w), Some(h)) = (first_win.width, first_win.height) {
-            ui.window.set_default_size(w, h);
+        if let (Some(w), Some(h)) = (first_win.width, first_win.height)
+            && let Some(win) = ui.window.upgrade()
+        {
+            win.set_default_size(w, h);
         }
         if restore_window_session(state, ui, first_win) {
             let removed_entry = {
@@ -1480,7 +1574,9 @@ fn reopen_last_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
         }
     }
     if active_is_current {
-        ui.window.present();
+        if let Some(win) = ui.window.upgrade() {
+            win.present();
+        }
     } else if let Some((_, active_win)) = spawned_windows.iter().find(|(i, _)| *i == active_win_idx)
     {
         active_win.present();
@@ -1494,7 +1590,7 @@ fn reopen_last_session(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
 fn wire_tab_context_menu(
     window: &adw::ApplicationWindow,
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
 ) {
     let menu = gtk4::gio::Menu::new();
     menu.append(Some("Pin / Unpin Tab"), Some("tab.toggle-pin"));
@@ -1503,16 +1599,20 @@ fn wire_tab_context_menu(
     menu.append(Some("Close Other Tabs"), Some("tab.close-others"));
     ui.tab_view.set_menu_model(Some(&menu));
 
-    let target_page: Rc<RefCell<Option<adw::TabPage>>> = Rc::new(RefCell::new(None));
+    let target_page: Rc<RefCell<Option<gtk4::glib::WeakRef<adw::TabPage>>>> =
+        Rc::new(RefCell::new(None));
 
     let actions = gtk4::gio::SimpleActionGroup::new();
 
     let close_others_action = gtk4::gio::SimpleAction::new("close-others", None);
     {
         let target_page = Rc::clone(&target_page);
-        let tab_view = ui.tab_view.clone();
+        let tab_view_weak = ui.tab_view.downgrade();
         close_others_action.connect_activate(move |_, _| {
-            let Some(keep) = target_page.borrow().clone() else {
+            let Some(tab_view) = tab_view_weak.upgrade() else {
+                return;
+            };
+            let Some(keep) = target_page.borrow().as_ref().and_then(|w| w.upgrade()) else {
                 return;
             };
             let mut to_close = Vec::new();
@@ -1532,10 +1632,12 @@ fn wire_tab_context_menu(
     let toggle_pin_action = gtk4::gio::SimpleAction::new("toggle-pin", None);
     {
         let target_page = Rc::clone(&target_page);
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         toggle_pin_action.connect_activate(move |_, _| {
-            let Some(page) = target_page.borrow().clone() else {
+            let Some((state, ui)) = weak.upgrade() else {
+                return;
+            };
+            let Some(page) = target_page.borrow().as_ref().and_then(|w| w.upgrade()) else {
                 return;
             };
             let next_pinned = !page.is_pinned();
@@ -1554,9 +1656,12 @@ fn wire_tab_context_menu(
     let toggle_mute_action = gtk4::gio::SimpleAction::new("toggle-mute", None);
     {
         let target_page = Rc::clone(&target_page);
-        let state = Rc::clone(state);
+        let state_weak = Rc::downgrade(state);
         toggle_mute_action.connect_activate(move |_, _| {
-            let Some(page) = target_page.borrow().clone() else {
+            let Some(state) = state_weak.upgrade() else {
+                return;
+            };
+            let Some(page) = target_page.borrow().as_ref().and_then(|w| w.upgrade()) else {
                 return;
             };
             let webview = {
@@ -1578,10 +1683,12 @@ fn wire_tab_context_menu(
     let duplicate_action = gtk4::gio::SimpleAction::new("duplicate", None);
     {
         let target_page = Rc::clone(&target_page);
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         duplicate_action.connect_activate(move |_, _| {
-            let Some(page) = target_page.borrow().clone() else {
+            let Some((state, ui)) = weak.upgrade() else {
+                return;
+            };
+            let Some(page) = target_page.borrow().as_ref().and_then(|w| w.upgrade()) else {
                 return;
             };
             let url = {
@@ -1608,19 +1715,21 @@ fn wire_tab_context_menu(
         let target_page = Rc::clone(&target_page);
         let close_others = close_others_action;
         ui.tab_view.connect_setup_menu(move |view, page| {
-            *target_page.borrow_mut() = page.cloned();
+            *target_page.borrow_mut() = page.map(adw::TabPage::downgrade);
             close_others.set_enabled(view.n_pages() > 1);
         });
     }
 }
 
-fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) {
     {
-        let state = Rc::clone(state);
-        let ui_clone = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         ui.tab_view.connect_selected_page_notify(move |view| {
+            let Some((state, ui)) = weak.upgrade() else {
+                return;
+            };
             let Some(page) = view.selected_page() else {
-                ui_clone.permission_bar.set_active_tab(None);
+                ui.permission_bar.set_active_tab(None);
                 return;
             };
 
@@ -1643,50 +1752,53 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
             };
 
             let (tab_id, url, entry) = selected;
-            ui_clone.hover_pill.set_url(None);
-            ui_clone.find_bar.on_active_tab_changed();
+            ui.hover_pill.set_url(None);
+            ui.find_bar.on_active_tab_changed();
 
             if let Some(entry) = entry {
                 if entry.is_recovery.get() {
-                    ui_clone.omnibox_ac.set_programmatic_text("");
-                    ui_clone.bookmark_btn.sync_for_url(SPEED_DIAL_URL);
-                    ui_clone.permission_bar.set_active_tab(None);
-                    ui_clone.back_btn.set_sensitive(false);
-                    ui_clone.forward_btn.set_sensitive(false);
-                    sync_shield_button_for_uri(&ui_clone, None);
+                    ui.omnibox_ac.set_programmatic_text("");
+                    ui.bookmark_btn.sync_for_url(SPEED_DIAL_URL);
+                    ui.permission_bar.set_active_tab(None);
+                    ui.back_btn.set_sensitive(false);
+                    ui.forward_btn.set_sensitive(false);
+                    sync_shield_button_for_uri(&ui, None);
                     return;
                 }
 
                 if entry.is_crashed.get() {
-                    sync_omnibox_for_uri(&ui_clone, &url);
-                    ui_clone.bookmark_btn.sync_for_url(&url);
-                    ui_clone.permission_bar.set_active_tab(None);
-                    ui_clone.back_btn.set_sensitive(false);
-                    ui_clone.forward_btn.set_sensitive(false);
-                    sync_shield_button_for_uri(&ui_clone, Some(&url));
+                    sync_omnibox_for_uri(&ui, &url);
+                    ui.bookmark_btn.sync_for_url(&url);
+                    ui.permission_bar.set_active_tab(None);
+                    ui.back_btn.set_sensitive(false);
+                    ui.forward_btn.set_sensitive(false);
+                    sync_shield_button_for_uri(&ui, Some(&url));
                     return;
                 }
 
-                sync_omnibox_for_uri(&ui_clone, &url);
-                ui_clone.bookmark_btn.sync_for_url(&url);
-                ui_clone.permission_bar.set_active_tab(Some(tab_id));
-                sync_shield_button_for_uri(&ui_clone, Some(&url));
-                let webview = wake_tab_if_needed(tab_id, &entry, &url, &state, &ui_clone);
-                sync_nav_buttons(&webview, &ui_clone);
+                sync_omnibox_for_uri(&ui, &url);
+                ui.bookmark_btn.sync_for_url(&url);
+                ui.permission_bar.set_active_tab(Some(tab_id));
+                sync_shield_button_for_uri(&ui, Some(&url));
+                let webview = wake_tab_if_needed(tab_id, &entry, &url, &state, &ui);
+                sync_nav_buttons(&webview, &ui);
             } else {
-                sync_omnibox_for_uri(&ui_clone, &url);
-                ui_clone.bookmark_btn.sync_for_url(&url);
-                ui_clone.permission_bar.set_active_tab(Some(tab_id));
-                sync_shield_button_for_uri(&ui_clone, Some(&url));
+                sync_omnibox_for_uri(&ui, &url);
+                ui.bookmark_btn.sync_for_url(&url);
+                ui.permission_bar.set_active_tab(Some(tab_id));
+                sync_shield_button_for_uri(&ui, Some(&url));
             }
 
-            persist_session_if_normal(&state, &ui_clone);
+            persist_session_if_normal(&state, &ui);
         });
     }
 
     {
-        let state = Rc::clone(state);
+        let state_weak = Rc::downgrade(state);
         ui.tab_view.connect_indicator_activated(move |_view, page| {
+            let Some(state) = state_weak.upgrade() else {
+                return;
+            };
             let webview = {
                 let st = state.borrow();
                 st.page_to_tab
@@ -1703,9 +1815,12 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     }
 
     {
-        let state = Rc::clone(state);
-        let ui_clone = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         ui.tab_view.connect_close_page(move |view, page| {
+            let Some((state, ui)) = weak.upgrade() else {
+                view.close_page_finish(page, true);
+                return gtk4::glib::Propagation::Stop;
+            };
             let closed_tab = {
                 let mut st = state.borrow_mut();
                 if let Some(tab_id) = st.page_to_tab.remove(page) {
@@ -1718,15 +1833,13 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
             };
 
             if let Some((tab_id, entry)) = closed_tab {
-                ui_clone.permission_bar.deny_for_tab(tab_id);
+                ui.permission_bar.deny_for_tab(tab_id);
                 if let Some(entry) = entry {
                     if entry.is_recovery.replace(false) {
-                        ui_clone.session_coord.clear_recovery_pending();
+                        ui.session_coord.clear_recovery_pending();
                     }
                     if let Some(hook_id) = entry.recovery_hook_id.take() {
-                        ui_clone
-                            .session_coord
-                            .unregister_recovery_dismiss_hook(hook_id);
+                        ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
                     }
                     let _old_view = entry.webview.borrow_mut().take();
                     *entry.session_state.borrow_mut() = None;
@@ -1737,15 +1850,16 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
             view.close_page_finish(page, true);
 
             if view.n_pages() == 0 {
-                let state_idle = Rc::clone(&state);
-                let ui_idle = ui_clone.clone();
+                let weak_idle = weak.clone();
                 gtk4::glib::idle_add_local_once(move || {
-                    if ui_idle.tab_view.n_pages() == 0 {
+                    if let Some((state_idle, ui_idle)) = weak_idle.upgrade()
+                        && ui_idle.tab_view.n_pages() == 0
+                    {
                         open_new_tab(&state_idle, &ui_idle, SPEED_DIAL_URL, false);
                     }
                 });
             } else {
-                persist_session_if_normal(&state, &ui_clone);
+                persist_session_if_normal(&state, &ui);
             }
 
             gtk4::glib::Propagation::Stop
@@ -1753,43 +1867,108 @@ fn wire_tab_view(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     }
 
     {
-        let state = Rc::clone(state);
-        let ui_clone = ui.clone();
-        ui.overview
-            .connect_create_tab(move |_| open_new_tab(&state, &ui_clone, SPEED_DIAL_URL, false));
+        let weak = WindowWeak::new(state, ui);
+        ui.overview.connect_create_tab(move |_| {
+            if let Some((state, ui)) = weak.upgrade() {
+                open_new_tab(&state, &ui, SPEED_DIAL_URL, false)
+            } else {
+                adw::TabView::new().append(&gtk4::Box::new(gtk4::Orientation::Vertical, 0))
+            }
+        });
     }
 }
 
-fn wire_hibernation_timer(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
-    let state = Rc::clone(state);
-    let ui_clone = ui.clone();
-    let window_weak = ui.window.downgrade();
+fn wire_hibernation_timer(
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &Rc<UiRefs>,
+) -> gtk4::glib::SourceId {
+    let weak = WindowWeak::new(state, ui);
 
     gtk4::glib::timeout_add_seconds_local(HIBERNATION_SWEEP_INTERVAL_SECS, move || {
-        if window_weak.upgrade().is_none() {
+        let Some((state, ui)) = weak.upgrade() else {
             return gtk4::glib::ControlFlow::Break;
-        }
-        let timeout_secs = ui_clone.config.borrow().hibernation_timeout_secs;
+        };
+        let timeout_secs = ui.config.borrow().hibernation_timeout_secs;
         if timeout_secs > 0 {
-            hibernate_tabs(&state, &ui_clone, timeout_secs);
+            hibernate_tabs_with_permission_bar(&state, &ui.permission_bar, timeout_secs);
         }
         gtk4::glib::ControlFlow::Continue
-    });
+    })
 }
 
-fn wire_close_persistence(
+#[allow(clippy::too_many_arguments)]
+fn wire_window_lifecycle(
     window: &adw::ApplicationWindow,
-    ui: &UiRefs,
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &Rc<UiRefs>,
     normal_window_id: Option<u64>,
+    downloads: DownloadsManager,
+    hibernation_timer_id: gtk4::glib::SourceId,
+    key_controller: gtk4::EventControllerKey,
+    panel_open_callback: NavCallbackSlot,
+    ac_nav_callback: NavCallbackSlot,
 ) {
-    let ui = ui.clone();
-    window.connect_close_request(move |_| {
-        ui.permission_bar.deny_all();
-        if let Some(win_id) = normal_window_id {
-            ui.session_coord.on_normal_window_closing(win_id);
-        }
-        gtk4::glib::Propagation::Proceed
-    });
+    let timer_slot = Rc::new(RefCell::new(Some(hibernation_timer_id)));
+    let key_controller_slot = Rc::new(RefCell::new(Some(key_controller)));
+    // The window's destroy handler owns the sole strong references to `UiRefs` and
+    // `BrowserState`; all widget/action/timer callbacks capture `WindowWeak` so closing
+    // a window breaks every cycle deterministically.
+    let lifetime_slot = Rc::new(RefCell::new(Some((Rc::clone(state), Rc::clone(ui)))));
+
+    {
+        let weak = WindowWeak::new(state, ui);
+        let downloads_for_close = downloads.clone();
+        window.connect_close_request(move |_| {
+            downloads_for_close.cleanup_on_window_close();
+            if let Some(ui) = weak.ui() {
+                ui.permission_bar.deny_all();
+                if let Some(win_id) = normal_window_id {
+                    ui.session_coord.on_normal_window_closing(win_id);
+                }
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+
+    {
+        window.connect_destroy(move |win| {
+            if let Some(source_id) = timer_slot.borrow_mut().take() {
+                source_id.remove();
+            }
+            downloads.cleanup_on_window_close();
+            *panel_open_callback.borrow_mut() = None;
+            *ac_nav_callback.borrow_mut() = None;
+
+            win.insert_action_group("tab", None::<&gtk4::gio::ActionGroup>);
+            if let Some(controller) = key_controller_slot.borrow_mut().take() {
+                win.remove_controller(&controller);
+            }
+
+            if let Some((state, ui)) = lifetime_slot.borrow_mut().take() {
+                ui.permission_bar.deny_all();
+                ui.private_paused_hosts.borrow_mut().clear();
+
+                if let Some(win_id) = normal_window_id {
+                    ui.session_coord.unregister_normal_window(win_id);
+                }
+
+                let drained: Vec<TabEntry> = {
+                    let mut st = state.borrow_mut();
+                    st.page_to_tab.clear();
+                    st.pages.drain().map(|(_, entry)| entry).collect()
+                };
+                for entry in drained {
+                    entry.is_recovery.set(false);
+                    if let Some(hook_id) = entry.recovery_hook_id.take() {
+                        ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
+                    }
+                    let _old_view = entry.webview.borrow_mut().take();
+                    *entry.session_state.borrow_mut() = None;
+                    clear_box_children(&entry.container);
+                }
+            }
+        });
+    }
 }
 
 fn can_hibernate_tab_entry(is_recovery: bool, is_crashed: bool) -> bool {
@@ -1797,6 +1976,14 @@ fn can_hibernate_tab_entry(is_recovery: bool, is_crashed: bool) -> bool {
 }
 
 fn hibernate_tabs(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, timeout_secs: u64) -> usize {
+    hibernate_tabs_with_permission_bar(state, &ui.permission_bar, timeout_secs)
+}
+
+fn hibernate_tabs_with_permission_bar(
+    state: &Rc<RefCell<BrowserState>>,
+    permission_bar: &PermissionBar,
+    timeout_secs: u64,
+) -> usize {
     let to_hibernate: Vec<(TabId, TabEntry, String)> = {
         let mut st = state.borrow_mut();
         let ids = st
@@ -1823,7 +2010,7 @@ fn hibernate_tabs(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, timeout_secs: 
 
     let count = to_hibernate.len();
     for (tab_id, entry, title) in to_hibernate {
-        ui.permission_bar.deny_for_tab(tab_id);
+        permission_bar.deny_for_tab(tab_id);
         hibernate_tab_entry(&entry, &title);
     }
     if count > 0 {
@@ -1871,7 +2058,7 @@ fn wake_tab_if_needed(
     entry: &TabEntry,
     url: &str,
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
 ) -> webkit6::WebView {
     if let Some(existing) = entry.webview.borrow().clone() {
         return existing;
@@ -1914,7 +2101,7 @@ fn wake_tab_if_needed(
     webview
 }
 
-fn reload_or_recover_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+fn reload_or_recover_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) {
     let Some(page) = ui.tab_view.selected_page() else {
         return;
     };
@@ -2051,7 +2238,7 @@ fn active_tab_uri(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) -> Option<Stri
         .map(|t| t.url.clone())
 }
 
-fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) {
     let popover = gtk4::Popover::new();
     popover.add_css_class("cavatina-app-menu");
     popover.set_width_request(260);
@@ -2064,9 +2251,11 @@ fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     popover.set_child(Some(&container));
     ui.shield_btn.set_popover(Some(&popover));
 
-    let state = Rc::clone(state);
-    let ui = ui.clone();
+    let weak = WindowWeak::new(state, ui);
     popover.connect_show(move |pop| {
+        let Some((state, ui)) = weak.upgrade() else {
+            return;
+        };
         clear_box_children(&container);
 
         let global_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -2085,15 +2274,16 @@ fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
         container.append(&global_row);
 
         {
-            let state = Rc::clone(&state);
-            let ui = ui.clone();
+            let weak = weak.clone();
             let pop_weak = pop.downgrade();
             global_switch.connect_state_set(move |_, active| {
-                ui.adblock.set_enabled(active);
-                let uri = active_tab_uri(&state, &ui);
-                sync_shield_button_for_uri(&ui, uri.as_deref());
-                if let Some(view) = active_webview(&state, &ui) {
-                    view.reload();
+                if let Some((state, ui)) = weak.upgrade() {
+                    ui.adblock.set_enabled(active);
+                    let uri = active_tab_uri(&state, &ui);
+                    sync_shield_button_for_uri(&ui, uri.as_deref());
+                    if let Some(view) = active_webview(&state, &ui) {
+                        view.reload();
+                    }
                 }
                 if let Some(p) = pop_weak.upgrade() {
                     p.popdown();
@@ -2125,51 +2315,52 @@ fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
             site_row.append(&site_switch);
             container.append(&site_row);
 
-            let state = Rc::clone(&state);
-            let ui = ui.clone();
+            let weak = weak.clone();
             let pop_weak = pop.downgrade();
             let host_owned = host;
             site_switch.connect_state_set(move |_, paused| {
-                if ui.is_private {
-                    let mut set = ui.private_paused_hosts.borrow_mut();
-                    if paused {
-                        set.insert(host_owned.clone());
-                    } else {
-                        set.remove(&host_owned);
-                    }
-                    drop(set);
+                if let Some((state, ui)) = weak.upgrade() {
+                    if ui.is_private {
+                        let mut set = ui.private_paused_hosts.borrow_mut();
+                        if paused {
+                            set.insert(host_owned.clone());
+                        } else {
+                            set.remove(&host_owned);
+                        }
+                        drop(set);
 
-                    let live_views: Vec<webkit6::WebView> = {
-                        let st = state.borrow();
-                        st.pages
-                            .values()
-                            .filter_map(|entry| entry.webview.borrow().clone())
-                            .collect()
-                    };
-                    for view in live_views {
-                        let uri = view.uri().map(|u| u.to_string());
-                        sync_webview_adblock_for_uri(&ui, &view, uri.as_deref());
+                        let live_views: Vec<webkit6::WebView> = {
+                            let st = state.borrow();
+                            st.pages
+                                .values()
+                                .filter_map(|entry| entry.webview.borrow().clone())
+                                .collect()
+                        };
+                        for view in live_views {
+                            let uri = view.uri().map(|u| u.to_string());
+                            sync_webview_adblock_for_uri(&ui, &view, uri.as_deref());
+                        }
+                        if let Some(view) = active_webview(&state, &ui) {
+                            view.reload();
+                        }
+                    } else {
+                        if let Err(err) = ui.storage.set_adblock_host_paused(&host_owned, paused) {
+                            let safe_host = redact_host_for_log(&host_owned, false);
+                            let safe_err = redact_error_for_log(&err.to_string(), false);
+                            tracing::warn!(
+                                err = %safe_err,
+                                host = %safe_host,
+                                "failed to persist per-site adblock setting"
+                            );
+                        }
+                        ui.adblock.set_host_paused(&host_owned, paused);
+                        if let Some(view) = active_webview(&state, &ui) {
+                            view.reload();
+                        }
                     }
-                    if let Some(view) = active_webview(&state, &ui) {
-                        view.reload();
-                    }
-                } else {
-                    if let Err(err) = ui.storage.set_adblock_host_paused(&host_owned, paused) {
-                        let safe_host = redact_host_for_log(&host_owned, false);
-                        let safe_err = redact_error_for_log(&err.to_string(), false);
-                        tracing::warn!(
-                            err = %safe_err,
-                            host = %safe_host,
-                            "failed to persist per-site adblock setting"
-                        );
-                    }
-                    ui.adblock.set_host_paused(&host_owned, paused);
-                    if let Some(view) = active_webview(&state, &ui) {
-                        view.reload();
-                    }
+                    let uri = active_tab_uri(&state, &ui);
+                    sync_shield_button_for_uri(&ui, uri.as_deref());
                 }
-                let uri = active_tab_uri(&state, &ui);
-                sync_shield_button_for_uri(&ui, uri.as_deref());
                 if let Some(p) = pop_weak.upgrade() {
                     p.popdown();
                 }
@@ -2181,50 +2372,56 @@ fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
 
 fn wire_nav_controls(
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
     tab_button: &adw::TabButton,
     new_tab_btn: &gtk4::Button,
 ) {
     {
-        let state = Rc::clone(state);
-        let ui_clone = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         ui.back_btn.connect_clicked(move |_| {
-            if let Some(view) = active_webview(&state, &ui_clone) {
+            if let Some((state, ui)) = weak.upgrade()
+                && let Some(view) = active_webview(&state, &ui)
+            {
                 view.go_back();
             }
         });
     }
 
     {
-        let state = Rc::clone(state);
-        let ui_clone = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         ui.forward_btn.connect_clicked(move |_| {
-            if let Some(view) = active_webview(&state, &ui_clone) {
+            if let Some((state, ui)) = weak.upgrade()
+                && let Some(view) = active_webview(&state, &ui)
+            {
                 view.go_forward();
             }
         });
     }
 
     {
-        let state = Rc::clone(state);
-        let ui_clone = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         ui.reload_btn.connect_clicked(move |_| {
-            reload_or_recover_active_tab(&state, &ui_clone);
+            if let Some((state, ui)) = weak.upgrade() {
+                reload_or_recover_active_tab(&state, &ui);
+            }
         });
     }
 
     {
-        let overview = ui.overview.clone();
+        let overview_weak = ui.overview.downgrade();
         tab_button.connect_clicked(move |_| {
-            overview.set_open(true);
+            if let Some(overview) = overview_weak.upgrade() {
+                overview.set_open(true);
+            }
         });
     }
 
     {
-        let state = Rc::clone(state);
-        let ui_clone = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         new_tab_btn.connect_clicked(move |_| {
-            open_new_tab(&state, &ui_clone, SPEED_DIAL_URL, true);
+            if let Some((state, ui)) = weak.upgrade() {
+                open_new_tab(&state, &ui, SPEED_DIAL_URL, true);
+            }
         });
     }
 
@@ -2249,21 +2446,23 @@ fn wire_nav_controls(
     }
 
     {
-        let state = Rc::clone(state);
-        let ui_clone = ui.clone();
+        let weak = WindowWeak::new(state, ui);
         ui.omnibox.connect_activate(move |entry| {
-            let target = if let Some(selected) = ui_clone.omnibox_ac.selected_url() {
-                ui_clone.omnibox_ac.dismiss();
+            let Some((state, ui)) = weak.upgrade() else {
+                return;
+            };
+            let target = if let Some(selected) = ui.omnibox_ac.selected_url() {
+                ui.omnibox_ac.dismiss();
                 selected
             } else {
-                ui_clone.omnibox_ac.dismiss();
+                ui.omnibox_ac.dismiss();
                 let raw = entry.text();
-                let cfg = ui_clone.config.borrow();
+                let cfg = ui.config.borrow();
                 OmniboxInput::resolve(raw.as_str(), &cfg)
                     .target_url()
                     .to_owned()
             };
-            navigate_active_tab(&state, &ui_clone, &target);
+            navigate_active_tab(&state, &ui, &target);
         });
     }
 }
@@ -2306,129 +2505,164 @@ fn wire_app_menu(
     menu_btn: &gtk4::MenuButton,
     downloads: &DownloadsManager,
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
 ) {
     let popover = gtk4::Popover::new();
     popover.add_css_class("cavatina-app-menu");
     popover.set_width_request(240);
 
     let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let weak = WindowWeak::new(state, ui);
 
     {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "New Tab",
             Some("Ctrl+T"),
             &popover,
             move || {
-                open_new_tab(&state, &ui, SPEED_DIAL_URL, true);
+                if let Some((state, ui)) = weak.upgrade() {
+                    open_new_tab(&state, &ui, SPEED_DIAL_URL, true);
+                }
             },
         ));
     }
     {
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "New Window",
             Some("Ctrl+N"),
             &popover,
-            move || open_new_normal_window(&ui),
+            move || {
+                if let Some(ui) = weak.ui() {
+                    open_new_normal_window(&ui);
+                }
+            },
         ));
     }
     {
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "New Private Window",
             Some("Ctrl+Shift+N"),
             &popover,
-            move || open_private_window(&ui),
+            move || {
+                if let Some(ui) = weak.ui() {
+                    open_private_window(&ui);
+                }
+            },
         ));
     }
     if !ui.is_private {
-        let state_for_reopen = Rc::clone(state);
-        let ui_for_reopen = ui.clone();
+        let weak_reopen = weak.clone();
         let reopen_btn = build_menu_item("Reopen Last Session", None, &popover, move || {
-            reopen_last_session(&state_for_reopen, &ui_for_reopen)
+            if let Some((state, ui)) = weak_reopen.upgrade() {
+                reopen_last_session(&state, &ui);
+            }
         });
         reopen_btn.set_tooltip_text(Some(
             "Reopen all windows and tabs from the previous session",
         ));
         list.append(&reopen_btn);
 
+        let reopen_btn_weak = reopen_btn.downgrade();
         let session_coord = Rc::clone(&ui.session_coord);
         popover.connect_show(move |_| {
-            let has_last = session_coord.load_restorable_last_session().is_some();
-            reopen_btn.set_sensitive(has_last);
+            if let Some(btn) = reopen_btn_weak.upgrade() {
+                let has_last = session_coord.load_restorable_last_session().is_some();
+                btn.set_sensitive(has_last);
+            }
         });
     }
 
     list.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
     {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "Quick Switcher…",
             Some("Ctrl+K"),
             &popover,
-            move || open_quick_switcher(&state, &ui),
+            move || {
+                if let Some((state, ui)) = weak.upgrade() {
+                    open_quick_switcher(&state, &ui);
+                }
+            },
         ));
     }
     {
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "Side Panel",
             Some("F4"),
             &popover,
-            move || toggle_side_panel(&ui),
+            move || {
+                if let Some(ui) = weak.ui() {
+                    toggle_side_panel(&ui);
+                }
+            },
         ));
     }
     {
-        let find_bar = ui.find_bar.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "Find in Page…",
             Some("Ctrl+F"),
             &popover,
-            move || find_bar.open(),
+            move || {
+                if let Some(ui) = weak.ui() {
+                    ui.find_bar.open();
+                }
+            },
         ));
     }
     {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "Print…",
             Some("Ctrl+P"),
             &popover,
-            move || print_active_tab(&state, &ui),
+            move || {
+                if let Some((state, ui)) = weak.upgrade() {
+                    print_active_tab(&state, &ui);
+                }
+            },
         ));
     }
     {
-        let downloads = downloads.clone();
+        let downloads_btn_weak = downloads.button().downgrade();
         list.append(&build_menu_item("Downloads", None, &popover, move || {
-            downloads.popup();
+            if let Some(btn) = downloads_btn_weak.upgrade() {
+                btn.set_visible(true);
+                btn.popup();
+            }
         }));
     }
 
     list.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
     {
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "Preferences…",
             Some("Ctrl+,"),
             &popover,
-            move || open_preferences_dialog(&ui),
+            move || {
+                if let Some(ui) = weak.ui() {
+                    open_preferences_dialog(&ui);
+                }
+            },
         ));
     }
     {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "Developer Tools",
             Some("F12"),
             &popover,
             move || {
-                if let Some(view) = active_webview(&state, &ui)
+                if let Some((state, ui)) = weak.upgrade()
+                    && let Some(view) = active_webview(&state, &ui)
                     && let Some(inspector) = view.inspector()
                 {
                     inspector.show();
@@ -2440,12 +2674,16 @@ fn wire_app_menu(
     list.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
     {
-        let ui = ui.clone();
+        let weak = weak.clone();
         list.append(&build_menu_item(
             "Quit Cavatina",
             Some("Ctrl+Q"),
             &popover,
-            move || ui.session_coord.quit_application(&ui.app),
+            move || {
+                if let Some(ui) = weak.ui() {
+                    ui.session_coord.quit_application(&ui.app);
+                }
+            },
         ));
     }
 
@@ -2453,7 +2691,7 @@ fn wire_app_menu(
     menu_btn.set_popover(Some(&popover));
 }
 
-fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, target: &str) {
+fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>, target: &str) {
     if let Some(page) = ui.tab_view.selected_page() {
         let active_pair = {
             let mut st = state.borrow_mut();
@@ -2500,9 +2738,12 @@ fn navigate_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs, target: &
 }
 
 fn open_preferences_dialog(ui: &UiRefs) {
+    let Some(win) = ui.window.upgrade() else {
+        return;
+    };
     let session_coord = Rc::clone(&ui.session_coord);
     show_preferences_dialog(
-        &ui.window,
+        &win,
         Rc::clone(&ui.config),
         ui.is_private,
         ui.network_session.clone(),
@@ -2553,8 +2794,9 @@ fn open_private_window_at(ui: &UiRefs, url: &str) {
 
 fn print_active_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     if let Some(view) = active_webview(state, ui) {
+        let win = ui.window.upgrade();
         let op = webkit6::PrintOperation::new(&view);
-        let _ = op.run_dialog(Some(&ui.window));
+        let _ = op.run_dialog(win.as_ref());
     }
 }
 
@@ -2574,7 +2816,10 @@ fn copy_active_url(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     let Some(clean) = copyable_page_url(&uri) else {
         return;
     };
-    ui.window.clipboard().set_text(clean);
+    let Some(win) = ui.window.upgrade() else {
+        return;
+    };
+    win.clipboard().set_text(clean);
     let toast = adw::Toast::builder().title("URL copied").timeout(2).build();
     ui.toast_overlay.add_toast(toast);
 }
@@ -2620,7 +2865,7 @@ fn switch_tab_by_target(ui: &UiRefs, target: TabSwitchTarget) {
     }
 }
 
-fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) {
     let open_tabs: Vec<OpenTabSnapshot> = {
         let st = state.borrow();
         st.workspace_manager
@@ -2640,78 +2885,91 @@ fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
             .collect()
     };
 
-    let state_for_action = Rc::clone(state);
-    let ui_for_action = ui.clone();
+    let weak = WindowWeak::new(state, ui);
 
+    let Some(win) = ui.window.upgrade() else {
+        return;
+    };
     show_quick_switcher(
-        &ui.window,
+        &win,
         open_tabs,
         &ui.storage,
         ui.is_private,
-        Rc::new(move |action| match action {
-            QuickAction::FocusTab(tab_id) => {
-                let target_page = {
-                    let st = state_for_action.borrow();
-                    st.pages.get(&tab_id).map(|entry| entry.tab_page.clone())
-                };
-                if let Some(page) = target_page {
-                    ui_for_action.tab_view.set_selected_page(&page);
+        Rc::new(move |action| {
+            let Some((state_for_action, ui_for_action)) = weak.upgrade() else {
+                return;
+            };
+            match action {
+                QuickAction::FocusTab(tab_id) => {
+                    let target_page = {
+                        let st = state_for_action.borrow();
+                        st.pages.get(&tab_id).map(|entry| entry.tab_page.clone())
+                    };
+                    if let Some(page) = target_page {
+                        ui_for_action.tab_view.set_selected_page(&page);
+                    }
                 }
-            }
-            QuickAction::Navigate(url) => {
-                if is_allowed_web_navigation_uri(&url) {
-                    navigate_active_tab(&state_for_action, &ui_for_action, &url);
+                QuickAction::Navigate(url) => {
+                    if is_allowed_web_navigation_uri(&url) {
+                        navigate_active_tab(&state_for_action, &ui_for_action, &url);
+                    }
                 }
-            }
-            QuickAction::NewWindow => {
-                open_new_normal_window(&ui_for_action);
-            }
-            QuickAction::NewPrivateWindow => {
-                open_private_window(&ui_for_action);
-            }
-            QuickAction::ReopenLastSession => {
-                reopen_last_session(&state_for_action, &ui_for_action);
-            }
-            QuickAction::ToggleAdblock => {
-                let _ = ui_for_action.adblock.toggle();
-                let uri = active_tab_uri(&state_for_action, &ui_for_action);
-                sync_shield_button_for_uri(&ui_for_action, uri.as_deref());
-            }
-            QuickAction::RefreshFilters => {
-                ui_for_action.adblock.refresh_remote_lists();
-            }
-            QuickAction::HibernateBackgroundTabs => {
-                hibernate_tabs(&state_for_action, &ui_for_action, 0);
-            }
-            QuickAction::PrintPage => {
-                print_active_tab(&state_for_action, &ui_for_action);
-            }
-            QuickAction::CopyCurrentUrl => {
-                copy_active_url(&state_for_action, &ui_for_action);
-            }
-            QuickAction::OpenDevTools => {
-                if let Some(view) = active_webview(&state_for_action, &ui_for_action)
-                    && let Some(inspector) = view.inspector()
-                {
-                    inspector.show();
+                QuickAction::NewWindow => {
+                    open_new_normal_window(&ui_for_action);
                 }
-            }
-            QuickAction::ToggleTabOverview => {
-                ui_for_action
-                    .overview
-                    .set_open(!ui_for_action.overview.is_open());
+                QuickAction::NewPrivateWindow => {
+                    open_private_window(&ui_for_action);
+                }
+                QuickAction::ReopenLastSession => {
+                    reopen_last_session(&state_for_action, &ui_for_action);
+                }
+                QuickAction::ToggleAdblock => {
+                    let _ = ui_for_action.adblock.toggle();
+                    let uri = active_tab_uri(&state_for_action, &ui_for_action);
+                    sync_shield_button_for_uri(&ui_for_action, uri.as_deref());
+                }
+                QuickAction::RefreshFilters => {
+                    ui_for_action.adblock.refresh_remote_lists();
+                }
+                QuickAction::HibernateBackgroundTabs => {
+                    hibernate_tabs(&state_for_action, &ui_for_action, 0);
+                }
+                QuickAction::PrintPage => {
+                    print_active_tab(&state_for_action, &ui_for_action);
+                }
+                QuickAction::CopyCurrentUrl => {
+                    copy_active_url(&state_for_action, &ui_for_action);
+                }
+                QuickAction::OpenDevTools => {
+                    if let Some(view) = active_webview(&state_for_action, &ui_for_action)
+                        && let Some(inspector) = view.inspector()
+                    {
+                        inspector.show();
+                    }
+                }
+                QuickAction::ToggleTabOverview => {
+                    ui_for_action
+                        .overview
+                        .set_open(!ui_for_action.overview.is_open());
+                }
             }
         }),
     );
 }
 
-fn wire_shortcuts(window: &adw::ApplicationWindow, state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+fn wire_shortcuts(
+    window: &adw::ApplicationWindow,
+    state: &Rc<RefCell<BrowserState>>,
+    ui: &Rc<UiRefs>,
+) -> gtk4::EventControllerKey {
     let controller = gtk4::EventControllerKey::new();
     controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
 
-    let state = Rc::clone(state);
-    let ui = ui.clone();
+    let weak = WindowWeak::new(state, ui);
     controller.connect_key_pressed(move |_, key, _keycode, modifiers| {
+        let Some((state, ui)) = weak.upgrade() else {
+            return gtk4::glib::Propagation::Proceed;
+        };
         let relevant = modifiers
             & (gtk4::gdk::ModifierType::CONTROL_MASK
                 | gtk4::gdk::ModifierType::SHIFT_MASK
@@ -2919,12 +3177,13 @@ fn wire_shortcuts(window: &adw::ApplicationWindow, state: &Rc<RefCell<BrowserSta
         gtk4::glib::Propagation::Proceed
     });
 
-    window.add_controller(controller);
+    window.add_controller(controller.clone());
+    controller
 }
 
 fn open_new_tab(
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
     url: &str,
     focus_bar: bool,
 ) -> adw::TabPage {
@@ -2953,7 +3212,7 @@ fn open_new_tab(
     page
 }
 
-fn reopen_last_closed_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
+fn reopen_last_closed_tab(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) {
     let reopened = {
         let mut st = state.borrow_mut();
         let maybe_id = st.workspace_manager.reopen_last_closed(now_unix_secs());
@@ -2981,7 +3240,7 @@ fn reopen_last_closed_tab(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
 #[allow(clippy::too_many_arguments)]
 fn attach_tab_page(
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
     tab_id: TabId,
     url: &str,
     initial_title: &str,
@@ -3045,7 +3304,7 @@ fn spawn_tab_webview(
     tab_page: &adw::TabPage,
     trusted_uri: &Rc<RefCell<Option<String>>>,
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
 ) -> webkit6::WebView {
     let webview = crate::webauthn::create_webauthn_webview(
         &ui.window,
@@ -3182,8 +3441,10 @@ fn connect_webview_signals(
     webview: &webkit6::WebView,
     trusted_uri: &Rc<RefCell<Option<String>>>,
     state: &Rc<RefCell<BrowserState>>,
-    ui: &UiRefs,
+    ui: &Rc<UiRefs>,
 ) {
+    let weak = WindowWeak::new(state, ui);
+
     {
         let is_private = ui.is_private;
         webview.connect_load_failed_with_tls_errors(move |view, failing_uri, _cert, errors| {
@@ -3192,38 +3453,46 @@ fn connect_webview_signals(
     }
 
     {
-        let permission_bar = ui.permission_bar.clone();
+        let weak = weak.clone();
         webview.connect_permission_request(move |view, request| {
+            let Some(ui) = weak.ui() else {
+                request.deny();
+                return true;
+            };
             let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
-            permission_bar.handle_request(tab_id, &uri, request)
+            ui.permission_bar.handle_request(tab_id, &uri, request)
         });
     }
 
     {
-        let state = Rc::clone(state);
-        let tab_page = tab_page.clone();
+        let state_weak = Rc::downgrade(state);
+        let tab_page_weak = tab_page.downgrade();
         webview.connect_is_playing_audio_notify(move |view| {
             let audible = view.is_playing_audio();
-            {
+            if let Some(state) = state_weak.upgrade() {
                 let mut st = state.borrow_mut();
                 let _ = st.workspace_manager.set_audible(tab_id, audible);
             }
-            sync_tab_indicator_icon(&tab_page, false, view.is_muted(), audible);
+            if let Some(tab_page) = tab_page_weak.upgrade() {
+                sync_tab_indicator_icon(&tab_page, false, view.is_muted(), audible);
+            }
         });
     }
 
     {
-        let ui = ui.clone();
+        let weak = weak.clone();
         webview.connect_context_menu(move |_view, menu, hit| {
             if hit.context_is_link()
                 && let Some(link_uri) = hit.link_uri()
                 && is_allowed_external_open_uri(link_uri.as_str())
             {
                 let action = gtk4::gio::SimpleAction::new("open-link-private", None);
-                let ui_for_open = ui.clone();
+                let weak_for_open = weak.clone();
                 let target_url = link_uri.to_string();
                 action.connect_activate(move |_, _| {
-                    open_private_window_at(&ui_for_open, &target_url);
+                    if let Some(ui) = weak_for_open.ui() {
+                        open_private_window_at(&ui, &target_url);
+                    }
                 });
                 let item = webkit6::ContextMenuItem::from_gaction(
                     &action,
@@ -3238,10 +3507,15 @@ fn connect_webview_signals(
     }
 
     {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
-        let tab_page = tab_page.clone();
+        let weak = weak.clone();
+        let tab_page_weak = tab_page.downgrade();
         webview.connect_web_process_terminated(move |view, reason| {
+            let Some((state, ui)) = weak.upgrade() else {
+                return;
+            };
+            let Some(tab_page) = tab_page_weak.upgrade() else {
+                return;
+            };
             let entry_and_url = {
                 let st = state.borrow();
                 let entry = st.pages.get(&tab_id).cloned();
@@ -3281,24 +3555,25 @@ fn connect_webview_signals(
                 ui.reload_btn.set_tooltip_text(Some("Reload (Ctrl+R)"));
             }
 
-            let state_reload = Rc::clone(&state);
-            let ui_reload = ui.clone();
+            let weak_reload = weak.clone();
             let entry_reload = entry.clone();
             let url_reload = url.clone();
             let crashed_widget = crate::tab_crash::build_crashed_tab_page(
                 &url,
                 reason,
                 Rc::new(move || {
-                    entry_reload.is_crashed.set(false);
-                    let wv = wake_tab_if_needed(
-                        tab_id,
-                        &entry_reload,
-                        &url_reload,
-                        &state_reload,
-                        &ui_reload,
-                    );
-                    wv.grab_focus();
-                    sync_nav_buttons(&wv, &ui_reload);
+                    if let Some((state_reload, ui_reload)) = weak_reload.upgrade() {
+                        entry_reload.is_crashed.set(false);
+                        let wv = wake_tab_if_needed(
+                            tab_id,
+                            &entry_reload,
+                            &url_reload,
+                            &state_reload,
+                            &ui_reload,
+                        );
+                        wv.grab_focus();
+                        sync_nav_buttons(&wv, &ui_reload);
+                    }
                 }),
             );
             entry.container.append(&crashed_widget);
@@ -3306,20 +3581,23 @@ fn connect_webview_signals(
     }
 
     {
-        let hover_pill = ui.hover_pill.clone();
+        let weak = weak.clone();
         webview.connect_mouse_target_changed(move |_view, hit, _modifiers| {
+            let Some(ui) = weak.ui() else {
+                return;
+            };
             if hit.context_is_link() {
-                hover_pill.set_url(hit.link_uri().as_deref());
+                ui.hover_pill.set_url(hit.link_uri().as_deref());
             } else {
-                hover_pill.set_url(None);
+                ui.hover_pill.set_url(None);
             }
         });
     }
 
     {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
+        let weak = weak.clone();
         webview.connect_create(move |_view, nav_action| {
+            let (state, ui) = weak.upgrade()?;
             if !nav_action.is_user_gesture() {
                 tracing::warn!("blocked non-user-gesture new-window request");
                 return None;
@@ -3341,18 +3619,20 @@ fn connect_webview_signals(
 
     {
         let committed_document = Rc::clone(&committed_document);
-        let storage = Rc::clone(&ui.storage);
-        let ui_for_load = ui.clone();
+        let weak = weak.clone();
         webview.connect_load_changed(move |view, event| {
+            let Some(ui) = weak.ui() else {
+                return;
+            };
             if event == webkit6::LoadEvent::Started {
                 let uri = view.uri().map(|u| u.to_string());
-                sync_webview_adblock_for_uri(&ui_for_load, view, uri.as_deref());
+                sync_webview_adblock_for_uri(&ui, view, uri.as_deref());
             } else if event == webkit6::LoadEvent::Committed {
                 committed_document.set(true);
-                if should_apply_saved_site_zoom(ui_for_load.is_private)
+                if should_apply_saved_site_zoom(ui.is_private)
                     && let Some(uri) = view.uri()
                 {
-                    apply_saved_site_zoom(view, &storage, uri.as_str());
+                    apply_saved_site_zoom(view, &ui.storage, uri.as_str());
                 }
             }
         });
@@ -3360,8 +3640,8 @@ fn connect_webview_signals(
 
     {
         let trusted_uri = Rc::clone(trusted_uri);
-        let tab_view = ui.tab_view.clone();
-        let tab_page = tab_page.clone();
+        let tab_view_weak = ui.tab_view.downgrade();
+        let tab_page_weak = tab_page.downgrade();
         let committed_document = Rc::clone(&committed_document);
         let is_private = ui.is_private;
         webview.connect_decide_policy(move |view, decision, decision_type| {
@@ -3399,15 +3679,21 @@ fn connect_webview_signals(
                         );
                         decision.download();
 
-                        if should_autoclose_download_tab(
-                            committed_document.get(),
-                            view.can_go_back(),
-                            tab_view.n_pages(),
-                        ) {
-                            let tv = tab_view.clone();
-                            let page = tab_page.clone();
+                        if let Some(tab_view) = tab_view_weak.upgrade()
+                            && should_autoclose_download_tab(
+                                committed_document.get(),
+                                view.can_go_back(),
+                                tab_view.n_pages(),
+                            )
+                        {
+                            let tv_weak = tab_view_weak.clone();
+                            let page_weak = tab_page_weak.clone();
                             gtk4::glib::idle_add_local_once(move || {
-                                tv.close_page(&page);
+                                if let (Some(tv), Some(page)) =
+                                    (tv_weak.upgrade(), page_weak.upgrade())
+                                {
+                                    tv.close_page(&page);
+                                }
                             });
                         }
                         return true;
@@ -3465,11 +3751,16 @@ fn connect_webview_signals(
     let last_origin: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
     {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
-        let tab_page = tab_page.clone();
+        let weak = weak.clone();
+        let tab_page_weak = tab_page.downgrade();
         let last_origin = Rc::clone(&last_origin);
         webview.connect_uri_notify(move |view| {
+            let Some((state, ui)) = weak.upgrade() else {
+                return;
+            };
+            let Some(tab_page) = tab_page_weak.upgrade() else {
+                return;
+            };
             let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
             let raw_title = view.title().map(|t| t.to_string()).unwrap_or_default();
             let title = display_title_for_uri(&uri, &raw_title);
@@ -3535,10 +3826,15 @@ fn connect_webview_signals(
     }
 
     {
-        let state = Rc::clone(state);
-        let ui = ui.clone();
-        let tab_page = tab_page.clone();
+        let weak = weak.clone();
+        let tab_page_weak = tab_page.downgrade();
         webview.connect_title_notify(move |view| {
+            let Some((state, ui)) = weak.upgrade() else {
+                return;
+            };
+            let Some(tab_page) = tab_page_weak.upgrade() else {
+                return;
+            };
             let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
             let raw_title = view.title().map(|t| t.to_string()).unwrap_or_default();
             let title = display_title_for_uri(&uri, &raw_title);
@@ -3559,9 +3855,15 @@ fn connect_webview_signals(
     }
 
     {
-        let ui = ui.clone();
-        let tab_page = tab_page.clone();
+        let weak = weak.clone();
+        let tab_page_weak = tab_page.downgrade();
         webview.connect_is_loading_notify(move |view| {
+            let Some(ui) = weak.ui() else {
+                return;
+            };
+            let Some(tab_page) = tab_page_weak.upgrade() else {
+                return;
+            };
             tab_page.set_loading(view.is_loading());
             if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
                 sync_nav_buttons(view, &ui);
@@ -3658,6 +3960,174 @@ fn escape_html(input: &str) -> String {
         }
     }
     escaped
+}
+
+/// Runs repeated Normal and Private window create/present/close/destroy cycles on the
+/// caller's OS main thread and verifies deterministic finalization with bounded RSS.
+///
+/// Requires `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` to be explicitly set
+/// so the user's real Cavatina profile is never touched.
+pub fn run_gtk_window_lifecycle_check() -> Result<(), Box<dyn std::error::Error>> {
+    for var in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+        if std::env::var_os(var).is_none_or(|v| v.is_empty()) {
+            return Err(format!(
+                    "{var} must be set to an isolated temporary directory before running lifecycle check"
+                )
+                .into());
+        }
+    }
+
+    fn read_vm_rss_kib() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    fn drain_main_context(rounds: usize) {
+        let ctx = gtk4::glib::MainContext::default();
+        for _ in 0..rounds {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+    }
+
+    let app = adw::Application::builder()
+        .application_id("dev.titanmaru.Cavatina.LifecycleTest")
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let test_result: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+    let result_slot = Rc::clone(&test_result);
+    app.connect_activate(move |app| {
+            let outcome: Result<(), String> = (|| {
+                let config = Rc::new(RefCell::new(Config {
+                    adblock_enabled: false,
+                    adblock_list_urls: Vec::new(),
+                    ..Config::default()
+                }));
+                let storage = Rc::new(Storage::open_in_memory().map_err(|e| e.to_string())?);
+                let coord = Rc::new(SessionCoordinator::new(Rc::clone(&storage)));
+
+                // Warm up WebKit/GTK one-time caches with one Normal + one Private cycle.
+                for mode in [WindowMode::Normal, WindowMode::Private] {
+                    let (win, opener) = build_window_with_startup(
+                        app,
+                        Rc::clone(&config),
+                        Rc::clone(&storage),
+                        Rc::clone(&coord),
+                        mode,
+                        WindowStartup::Fresh,
+                    );
+                    win.present();
+                    drain_main_context(4);
+                    win.close();
+                    win.destroy();
+                    drop(opener);
+                    drop(win);
+                    drain_main_context(6);
+                }
+
+                let rss_baseline = read_vm_rss_kib().unwrap_or(0);
+                let mut leaked_normal = 0usize;
+                let mut leaked_private = 0usize;
+
+                for i in 0..10 {
+                    let (win_n, opener_n) = build_window_with_startup(
+                        app,
+                        Rc::clone(&config),
+                        Rc::clone(&storage),
+                        Rc::clone(&coord),
+                        WindowMode::Normal,
+                        WindowStartup::Fresh,
+                    );
+                    let destroyed_n = Rc::new(Cell::new(false));
+                    {
+                        let destroyed_n = Rc::clone(&destroyed_n);
+                        win_n.connect_destroy(move |_| destroyed_n.set(true));
+                    }
+                    let weak_n = win_n.downgrade();
+                    win_n.present();
+                    drain_main_context(3);
+                    win_n.close();
+                    win_n.destroy();
+                    drop(opener_n);
+                    drop(win_n);
+                    drain_main_context(6);
+                    if !destroyed_n.get() {
+                        return Err(format!("normal cycle {i} did not emit destroy"));
+                    }
+                    if weak_n.upgrade().is_some() {
+                        leaked_normal += 1;
+                    }
+
+                    let (win_p, opener_p) = build_window_with_startup(
+                        app,
+                        Rc::clone(&config),
+                        Rc::clone(&storage),
+                        Rc::clone(&coord),
+                        WindowMode::Private,
+                        WindowStartup::Fresh,
+                    );
+                    let destroyed_p = Rc::new(Cell::new(false));
+                    {
+                        let destroyed_p = Rc::clone(&destroyed_p);
+                        win_p.connect_destroy(move |_| destroyed_p.set(true));
+                    }
+                    let weak_p = win_p.downgrade();
+                    win_p.present();
+                    drain_main_context(3);
+                    win_p.close();
+                    win_p.destroy();
+                    drop(opener_p);
+                    drop(win_p);
+                    drain_main_context(6);
+                    if !destroyed_p.get() {
+                        return Err(format!("private cycle {i} did not emit destroy"));
+                    }
+                    if weak_p.upgrade().is_some() {
+                        leaked_private += 1;
+                    }
+                }
+
+                let rss_after = read_vm_rss_kib().unwrap_or(0);
+                eprintln!(
+                    "LIFECYCLE_MEASURE: cycles=10x(normal+private) baseline_rss_kib={rss_baseline} after_rss_kib={rss_after} delta_kib={} leaked_normal={leaked_normal} leaked_private={leaked_private}",
+                    rss_after.saturating_sub(rss_baseline)
+                );
+
+                if leaked_normal != 0 {
+                    return Err(format!("leaked {leaked_normal} closed Normal windows"));
+                }
+                if leaked_private != 0 {
+                    return Err(format!("leaked {leaked_private} closed Private windows"));
+                }
+                if coord.has_live_normal_window() {
+                    return Err("SessionCoordinator still reported a live normal window".into());
+                }
+                if coord.normal_downloads().live_registered_count() != 0 {
+                    return Err("NormalDownloadRouter still had registered windows".into());
+                }
+                Ok(())
+            })();
+            *result_slot.borrow_mut() = Some(outcome);
+            app.quit();
+        });
+
+    let _ = app.run_with_args::<&str>(&[]);
+    match test_result.borrow_mut().take() {
+        Some(Ok(())) => Ok(()),
+        Some(Err(msg)) => Err(msg.into()),
+        None => Err("GTK lifecycle check activate handler did not run".into()),
+    }
 }
 
 #[cfg(test)]
