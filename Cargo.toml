@@ -17,7 +17,7 @@ repository = "https://github.com/titanmaru/cavatina"
 adblock = { version = "0.13.7", features = ["content-blocking"] }
 async-channel = "2.5"
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 directories = "6.0"
 getrandom = "0.3"
 psl = "2.1"
