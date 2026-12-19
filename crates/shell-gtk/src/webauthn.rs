@@ -146,7 +146,7 @@ fn cancel_ceremony_if_current(
 /// Creates a `WebView` with Cavatina's hardened native Rust WebAuthn caBLEv2 bridge
 /// and adblock content filters attached, optionally bound to an ephemeral `NetworkSession`.
 pub fn create_webauthn_webview(
-    parent_window: &adw::ApplicationWindow,
+    parent_window: &gtk4::glib::WeakRef<adw::ApplicationWindow>,
     adblock: &AdblockManager,
     network_session: Option<&webkit6::NetworkSession>,
     is_private: bool,
@@ -220,7 +220,7 @@ pub fn create_webauthn_webview(
     }
 
     let webview_weak = webview.downgrade();
-    let window_weak = parent_window.downgrade();
+    let window_weak = parent_window.clone();
     let slot_for_msg = Rc::clone(&ceremony_slot);
 
     ucm.connect_script_message_with_reply_received(
