@@ -52,18 +52,24 @@ Cavatina separates browser core logic, passkey authentication, and platform UI a
 On Ubuntu 26.04 or compatible Debian-based distributions:
 
 ```bash
-sudo apt install -y libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libdbus-1-dev libssl-dev gstreamer1.0-plugins-bad
+sudo apt install -y libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libdbus-1-dev libssl-dev gstreamer1.0-plugins-bad nodejs desktop-file-utils
 ```
 
-Ensure a Rust toolchain (edition 2024) is installed via [rustup](https://rustup.rs/). [`just`](https://github.com/casey/just) and [`cargo-nextest`](https://nexte.st/) are optional task-runner conveniences.
+Ensure a Rust toolchain (edition 2024) is installed via [rustup](https://rustup.rs/). `nodejs` and `desktop-file-utils` (`desktop-file-validate`) are used by `just check`. [`just`](https://github.com/casey/just) and [`cargo-nextest`](https://nexte.st/) are optional task-runner conveniences; dependency hygiene tools (`cargo-audit`, `cargo-deny`, `cargo-machete`) can be installed via [`mise`](https://mise.jdx.dev/) (`mise use -g cargo-audit cargo-deny "cargo:cargo-machete"`).
 
 ## Build, Run & Install
 
 Using `just`:
 
 ```bash
-# Run clippy and tests across the full workspace
+# Run fmt, JS syntax, desktop-file validation, locked clippy, and nextest across the workspace
 just check
+
+# Run Rust advisory, license, ban, and unused-dependency checks (cargo audit/deny/machete)
+just check-hygiene
+
+# Inspect installed GTK4/libadwaita/WebKitGTK versions and pending Ubuntu apt updates
+just check-webkit-security
 
 # Build and launch the optimized release binary
 just run
@@ -81,15 +87,20 @@ just install-desktop
 just uninstall-desktop
 ```
 
+See [`SECURITY.md`](SECURITY.md) for WebKitGTK security-update monitoring and [`CONTRIBUTING.md`](CONTRIBUTING.md) for full contributor checks.
+
 Without `just` (plain `cargo`):
 
 ```bash
-# Full workspace check & test
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace
+# Full workspace check & test (locked)
+cargo fmt --all -- --check
+node --check crates/shell-gtk/src/webauthn_shim.js
+desktop-file-validate assets/dev.titanmaru.Cavatina.desktop
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --workspace
 
 # Release run
-RUST_LOG=info cargo run --release -p shell-gtk --bin cavatina
+RUST_LOG=info cargo run --locked --release -p shell-gtk --bin cavatina
 
 # Optional: build a .deb package (requires cargo-deb)
 cargo deb -p shell-gtk

@@ -200,14 +200,49 @@ pub struct PermissionBar {
     inner: Rc<PermissionBarInner>,
 }
 
+/// Returns the permission banner revealer transition duration respecting reduced-motion preferences.
+pub fn permission_transition_duration(animations_enabled: bool) -> u32 {
+    if animations_enabled { 140 } else { 0 }
+}
+
+/// Returns the permission banner revealer transition type respecting reduced-motion preferences.
+pub fn permission_transition_type(animations_enabled: bool) -> gtk4::RevealerTransitionType {
+    if animations_enabled {
+        gtk4::RevealerTransitionType::SlideDown
+    } else {
+        gtk4::RevealerTransitionType::None
+    }
+}
+
 impl PermissionBar {
     /// Creates a new hidden `PermissionBar`.
     pub fn new() -> Self {
+        let animations_enabled =
+            gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
         let revealer = gtk4::Revealer::builder()
             .reveal_child(false)
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .transition_duration(140)
+            .transition_type(permission_transition_type(animations_enabled))
+            .transition_duration(permission_transition_duration(animations_enabled))
             .build();
+
+        if let Some(settings) = gtk4::Settings::default() {
+            let revealer_weak = revealer.downgrade();
+            let handler_id = settings.connect_gtk_enable_animations_notify(move |s| {
+                if let Some(rev) = revealer_weak.upgrade() {
+                    let enabled = s.is_gtk_enable_animations();
+                    rev.set_transition_type(permission_transition_type(enabled));
+                    rev.set_transition_duration(permission_transition_duration(enabled));
+                }
+            });
+            let handler_slot = Rc::new(RefCell::new(Some(handler_id)));
+            revealer.connect_destroy(move |_| {
+                if let (Some(id), Some(s)) =
+                    (handler_slot.borrow_mut().take(), gtk4::Settings::default())
+                {
+                    s.disconnect(id);
+                }
+            });
+        }
 
         let container = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
@@ -482,6 +517,20 @@ mod tests {
         assert_eq!(
             format_permission_prompt("\u{202E}\r\n", PermissionKind::Geolocation),
             "This site wants to use Location"
+        );
+    }
+
+    #[test]
+    fn permission_transition_respects_reduced_motion() {
+        assert_eq!(permission_transition_duration(true), 140);
+        assert_eq!(
+            permission_transition_type(true),
+            gtk4::RevealerTransitionType::SlideDown
+        );
+        assert_eq!(permission_transition_duration(false), 0);
+        assert_eq!(
+            permission_transition_type(false),
+            gtk4::RevealerTransitionType::None
         );
     }
 }

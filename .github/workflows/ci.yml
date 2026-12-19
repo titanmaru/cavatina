@@ -50,8 +50,19 @@ jobs:
           pkg-config --modversion gtk4 libadwaita-1 webkitgtk-6.0
           desktop-file-validate assets/dev.titanmaru.Cavatina.desktop
 
-      - name: Clippy (workspace)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (workspace, locked)
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Test (workspace)
-        run: cargo test --workspace
+      - name: Test (workspace, locked)
+        run: cargo test --locked --workspace
+
+      - name: Install dependency hygiene tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny,cargo-machete
+
+      - name: Dependency hygiene (audit, deny, machete)
+        run: |
+          cargo audit
+          cargo deny check
+          cargo machete crates

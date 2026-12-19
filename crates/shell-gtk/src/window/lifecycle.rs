@@ -28,11 +28,15 @@ pub(super) fn wire_window_lifecycle(
     downloads: DownloadsManager,
     hibernation_timer_id: gtk4::glib::SourceId,
     key_controller: gtk4::EventControllerKey,
+    high_contrast_handler_id: gtk4::glib::SignalHandlerId,
+    adblock_listener_id: u64,
     panel_open_callback: NavCallbackSlot,
+    panel_close_callback: CloseCallbackSlot,
     ac_nav_callback: NavCallbackSlot,
 ) {
     let timer_slot = Rc::new(RefCell::new(Some(hibernation_timer_id)));
     let key_controller_slot = Rc::new(RefCell::new(Some(key_controller)));
+    let high_contrast_slot = Rc::new(RefCell::new(Some(high_contrast_handler_id)));
     // The window's destroy handler owns the sole strong references to `UiRefs` and
     // `BrowserState`; all widget/action/timer callbacks capture `WindowWeak` so closing
     // a window breaks every cycle deterministically.
@@ -58,8 +62,12 @@ pub(super) fn wire_window_lifecycle(
             if let Some(source_id) = timer_slot.borrow_mut().take() {
                 source_id.remove();
             }
+            if let Some(handler_id) = high_contrast_slot.borrow_mut().take() {
+                adw::StyleManager::default().disconnect(handler_id);
+            }
             downloads.cleanup_on_window_close();
             *panel_open_callback.borrow_mut() = None;
+            *panel_close_callback.borrow_mut() = None;
             *ac_nav_callback.borrow_mut() = None;
 
             win.insert_action_group("tab", None::<&gtk4::gio::ActionGroup>);
@@ -68,6 +76,8 @@ pub(super) fn wire_window_lifecycle(
             }
 
             if let Some((state, ui)) = lifetime_slot.borrow_mut().take() {
+                ui.adblock.unsubscribe_status(adblock_listener_id);
+                *ui.shield_status_label.borrow_mut() = None;
                 ui.permission_bar.deny_all();
                 ui.private_paused_hosts.borrow_mut().clear();
 

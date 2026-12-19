@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -390,6 +390,7 @@ pub fn show_quick_switcher(
     storage: &Rc<Storage>,
     is_private: bool,
     on_action: Rc<dyn Fn(QuickAction)>,
+    on_dismiss: Rc<dyn Fn()>,
 ) {
     let bookmarks = Rc::new(storage.list_bookmarks().unwrap_or_default());
     let history = Rc::new(if is_private {
@@ -419,6 +420,7 @@ pub fn show_quick_switcher(
         .margin_end(12)
         .hexpand(true)
         .build();
+    search_entry.update_property(&[gtk4::accessible::Property::Label("Quick Switcher search")]);
 
     let separator = gtk4::Separator::new(gtk4::Orientation::Horizontal);
 
@@ -469,10 +471,12 @@ pub fn show_quick_switcher(
         })
     };
 
+    let action_triggered = Rc::new(Cell::new(false));
     let trigger_row: Rc<dyn Fn(i32)> = {
         let current_items = Rc::clone(&current_items);
         let dialog_weak = dialog.downgrade();
         let on_action = Rc::clone(&on_action);
+        let action_triggered = Rc::clone(&action_triggered);
         Rc::new(move |idx: i32| {
             let action = usize::try_from(idx).ok().and_then(|i| {
                 current_items
@@ -481,6 +485,7 @@ pub fn show_quick_switcher(
                     .map(|item| item.action.clone())
             });
             if let Some(action) = action {
+                action_triggered.set(true);
                 if let Some(dialog) = dialog_weak.upgrade() {
                     dialog.close();
                 }
@@ -488,6 +493,15 @@ pub fn show_quick_switcher(
             }
         })
     };
+
+    {
+        let action_triggered = Rc::clone(&action_triggered);
+        dialog.connect_closed(move |_| {
+            if !action_triggered.get() {
+                on_dismiss();
+            }
+        });
+    }
 
     refresh_results("");
 

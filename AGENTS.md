@@ -16,8 +16,16 @@ Cavatina is a fast, minimal, Opera/Netscape-restomod web browser written in Rust
   - `protocol.rs`: Authoritative origin checks (`https://` or `http://localhost`), W3C `clientDataJSON` origin (`origin().ascii_serialization()`), Public Suffix List (`psl`) `rpId` validation, and JSON parsing.
   - `cable.rs`: BlueZ BLE proximity advert, Noise P-256 WebSocket tunnel, CTAP2 registration/assertion normalization (including discoverable `userHandle` key `0x04`), QR matrix encoding, and mock-backend E2E tests.
 - **`crates/shell-gtk`** — Thin native GTK4 + `libadwaita` + WebKitGTK 6.0 presentation shell:
-  - `main.rs`: `GSK_RENDERER=gl` safe one-shot re-exec on Linux, `GApplication` single-instance lifecycle (`HANDLES_COMMAND_LINE`, `--private`), startup crash detection, and clean shutdown marking.
-  - `window.rs`: `SessionCoordinator` (multi-window tracking, live session snapshots, external URL routing), `AdwTabView`/`AdwTabBar`/`AdwTabOverview`, auto-hibernation sweep, WebKitGTK tuning, navigation policy, and shortcuts.
+  - `main.rs`: Thin launcher with `GSK_RENDERER=gl` safe one-shot re-exec on Linux.
+  - `lib.rs`: `GApplication` single-instance lifecycle (`HANDLES_COMMAND_LINE`, `--private`), startup crash detection, clean shutdown marking, and `run_gtk_window_lifecycle_check` re-export.
+  - `window/`: Decomposed browser window modules:
+    - `window/mod.rs`: Core types (`WindowMode`, `WindowUrlOpener`, `WindowWeak`, `UiRefs`, `TabEntry`, `BrowserState`), window assembly, shared helpers, and `pub use` re-exports.
+    - `window/session.rs`: `SessionCoordinator` (multi-window tracking, live session snapshots, crash recovery, atomic clear-history hooks, external URL routing).
+    - `window/webview.rs`: WebKit runtime/settings, `cavatina://` scheme (`speeddial.html`), zoom, navigation & download policy, WebView signals.
+    - `window/tabs.rs`: Tab context menu, `AdwTabView` wiring, hibernation/wake, tab switching & navigation.
+    - `window/actions.rs`: Shield popover, nav controls, app menu, shortcuts, quick switcher, preferences/window spawning, URL copy, print.
+    - `window/lifecycle.rs`: Hibernation sweep timer, window close/destroy teardown, `run_gtk_window_lifecycle_check`.
+  - `tests/gtk_lifecycle.rs`: Harness-free OS-main-thread window create/destroy leak check (gated by `CAVATINA_RUN_GTK_LIFECYCLE=1` with isolated `XDG_*` dirs).
   - `session_restore_page.rs`: Native GTK4/`libadwaita` crash-recovery main page (zero WebView, zero JS bridge).
   - `omnibox_popup.rs`: Non-intrusive address-bar autocomplete dropdown (disabled in Private windows, exact row-ID history deletion).
   - `webauthn.rs` + `webauthn_shim.js`: Per-WebView 256-bit `BRIDGE_TOKEN` top-frame JS bridge and native `AdwDialog` QR modal.
@@ -59,8 +67,10 @@ Run after edits before reporting completion:
 ```bash
 cargo fmt --all -- --check
 node --check crates/shell-gtk/src/webauthn_shim.js
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace
+desktop-file-validate assets/dev.titanmaru.Cavatina.desktop
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --workspace
+just check-hygiene
 ```
 For `browser-core`-only checks: `just check-core`.
 To build and atomically upgrade the local desktop installation (preserves cookies, cache, `browser.db`, and `config.toml`):
@@ -70,4 +80,4 @@ just install-desktop
 
 ## Orchestration Convention
 - Lead agent plans architecture, defines module/trait contracts, reviews diffs, audits security boundaries, and runs verification.
-- Delegate bounded module implementations and unit tests to `flash` subagents with disjoint file ownership; keep edits in `window.rs` serialized to avoid conflicts.
+- Delegate bounded module implementations and unit tests to `flash` subagents with disjoint file ownership; keep edits within the same `window/*.rs` submodule serialized to avoid conflicts.

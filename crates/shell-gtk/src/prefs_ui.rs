@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use browser_core::Config;
+use browser_core::{Config, redact_error_for_log};
 use gtk4::prelude::*;
 use libadwaita as adw;
 
@@ -112,6 +112,30 @@ fn target_network_session(
 /// Returns whether Preferences should show persistent Normal-profile browsing-history controls.
 pub fn should_show_persistent_history_clear(is_private: bool) -> bool {
     !is_private
+}
+
+/// Presents a native `AdwAlertDialog` confirming an irreversible/destructive action.
+pub fn confirm_destructive_action(
+    parent: &impl IsA<gtk4::Widget>,
+    heading: &str,
+    body: &str,
+    confirm_label: &str,
+    on_confirm: impl FnOnce() + 'static,
+) {
+    let dialog = adw::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("confirm", confirm_label);
+    dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    dialog.choose(Some(parent), gtk4::gio::Cancellable::NONE, move |resp| {
+        if resp == "confirm" {
+            on_confirm();
+        }
+    });
 }
 
 /// Builds and presents Cavatina's compact single-page Preferences dialog (`Ctrl+,`).
@@ -246,17 +270,32 @@ pub fn show_preferences_dialog(
         {
             let clear_cb = Rc::clone(&on_clear_history);
             let row_weak = clear_history_row.downgrade();
+            let dialog_weak = dialog.downgrade();
             clear_history_btn.connect_clicked(move |_| {
-                let Some(row) = row_weak.upgrade() else {
+                let Some(dlg) = dialog_weak.upgrade() else {
                     return;
                 };
-                match clear_cb() {
-                    Ok(_) => row.set_subtitle("History & session data cleared"),
-                    Err(err) => {
-                        tracing::warn!(%err, "failed to clear browsing history");
-                        row.set_subtitle("Failed to clear history");
-                    }
-                }
+                let clear_cb = Rc::clone(&clear_cb);
+                let row_weak = row_weak.clone();
+                confirm_destructive_action(
+                    &dlg,
+                    "Clear browsing history?",
+                    "This removes all saved visit history and session snapshots. Open tabs stay open.",
+                    "Clear History",
+                    move || {
+                        let Some(row) = row_weak.upgrade() else {
+                            return;
+                        };
+                        match clear_cb() {
+                            Ok(_) => row.set_subtitle("History & session data cleared"),
+                            Err(err) => {
+                                let safe_err = redact_error_for_log(&err.to_string(), false);
+                                tracing::warn!(err = %safe_err, "failed to clear browsing history");
+                                row.set_subtitle("Failed to clear history");
+                            }
+                        }
+                    },
+                );
             });
         }
         privacy_group.add(&clear_history_row);
@@ -282,59 +321,85 @@ pub fn show_preferences_dialog(
     {
         let row_weak = clear_data_row.downgrade();
         let btn_weak = clear_data_btn.downgrade();
+        let dialog_weak = dialog.downgrade();
+        let confirm_body = if is_private {
+            "This clears cookies, site storage, and cache for this Private window only."
+        } else {
+            "This signs you out of websites and empties WebKit caches."
+        };
         clear_data_btn.connect_clicked(move |_| {
-            let Some(mgr) = target_network_session(is_private, private_network_session.as_ref())
-                .and_then(|s| s.website_data_manager())
-            else {
-                if let Some(row) = row_weak.upgrade() {
-                    row.set_subtitle("Website data manager unavailable");
-                }
+            let Some(dlg) = dialog_weak.upgrade() else {
                 return;
             };
-
-            if let Some(btn) = btn_weak.upgrade() {
-                btn.set_sensitive(false);
-            }
-
-            let types = webkit6::WebsiteDataTypes::COOKIES
-                | webkit6::WebsiteDataTypes::LOCAL_STORAGE
-                | webkit6::WebsiteDataTypes::SESSION_STORAGE
-                | webkit6::WebsiteDataTypes::INDEXEDDB_DATABASES
-                | webkit6::WebsiteDataTypes::DISK_CACHE
-                | webkit6::WebsiteDataTypes::MEMORY_CACHE
-                | webkit6::WebsiteDataTypes::OFFLINE_APPLICATION_CACHE;
-
-            let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
-            mgr.clear(
-                types,
-                webkit6::glib::TimeSpan::from_seconds(0),
-                webkit6::gio::Cancellable::NONE,
-                move |res| {
-                    let _ = tx.send_blocking(res.map_err(|err| err.to_string()));
-                },
-            );
-
+            let private_session = private_network_session.clone();
             let row_weak = row_weak.clone();
             let btn_weak = btn_weak.clone();
-            gtk4::glib::MainContext::default().spawn_local(async move {
-                let result = rx.recv().await;
-                if let Some(btn) = btn_weak.upgrade() {
-                    btn.set_sensitive(true);
-                }
-                let Some(row) = row_weak.upgrade() else {
-                    return;
-                };
-                match result {
-                    Ok(Ok(())) => row.set_subtitle("Cookies & cache cleared"),
-                    Ok(Err(err)) => {
-                        tracing::warn!(%err, "failed to clear WebKit website data");
-                        row.set_subtitle("Failed to clear cookies & cache");
+            confirm_destructive_action(
+                &dlg,
+                "Clear cookies and cache?",
+                confirm_body,
+                "Clear Data",
+                move || {
+                    let Some(mgr) = target_network_session(is_private, private_session.as_ref())
+                        .and_then(|s| s.website_data_manager())
+                    else {
+                        if let Some(row) = row_weak.upgrade() {
+                            row.set_subtitle("Website data manager unavailable");
+                        }
+                        return;
+                    };
+
+                    if let Some(btn) = btn_weak.upgrade() {
+                        btn.set_sensitive(false);
                     }
-                    Err(err) => {
-                        tracing::warn!(%err, "website data clear channel closed unexpectedly");
-                    }
-                }
-            });
+
+                    let types = webkit6::WebsiteDataTypes::COOKIES
+                        | webkit6::WebsiteDataTypes::LOCAL_STORAGE
+                        | webkit6::WebsiteDataTypes::SESSION_STORAGE
+                        | webkit6::WebsiteDataTypes::INDEXEDDB_DATABASES
+                        | webkit6::WebsiteDataTypes::DISK_CACHE
+                        | webkit6::WebsiteDataTypes::MEMORY_CACHE
+                        | webkit6::WebsiteDataTypes::OFFLINE_APPLICATION_CACHE;
+
+                    let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+                    mgr.clear(
+                        types,
+                        webkit6::glib::TimeSpan::from_seconds(0),
+                        webkit6::gio::Cancellable::NONE,
+                        move |res| {
+                            let _ = tx.send_blocking(res.map_err(|err| err.to_string()));
+                        },
+                    );
+
+                    let row_weak = row_weak.clone();
+                    let btn_weak = btn_weak.clone();
+                    gtk4::glib::MainContext::default().spawn_local(async move {
+                        let result = rx.recv().await;
+                        if let Some(btn) = btn_weak.upgrade() {
+                            btn.set_sensitive(true);
+                        }
+                        let Some(row) = row_weak.upgrade() else {
+                            return;
+                        };
+                        match result {
+                            Ok(Ok(())) => row.set_subtitle("Cookies & cache cleared"),
+                            Ok(Err(err)) => {
+                                let safe_err = redact_error_for_log(&err, is_private);
+                                tracing::warn!(err = %safe_err, "failed to clear WebKit website data");
+                                row.set_subtitle("Failed to clear cookies & cache");
+                            }
+                            Err(err) => {
+                                let safe_err = redact_error_for_log(&err.to_string(), is_private);
+                                tracing::warn!(
+                                    err = %safe_err,
+                                    "website data clear channel closed unexpectedly"
+                                );
+                                row.set_subtitle("Failed to clear cookies & cache");
+                            }
+                        }
+                    });
+                },
+            );
         });
     }
     privacy_group.add(&clear_data_row);
@@ -362,29 +427,43 @@ pub fn show_preferences_dialog(
     {
         let cfg = Rc::clone(&config);
         let parent_weak = parent.downgrade();
+        let row_weak = config_row.downgrade();
         open_btn.connect_clicked(move |_| {
             let path = match Config::default_config_path() {
                 Ok(path) => path,
                 Err(err) => {
-                    tracing::warn!(%err, "failed to resolve default config path");
+                    let safe_err = redact_error_for_log(&err.to_string(), false);
+                    tracing::warn!(err = %safe_err, "failed to resolve default config path");
+                    if let Some(row) = row_weak.upgrade() {
+                        row.set_subtitle("Failed to open configuration file");
+                    }
                     return;
                 }
             };
             if !path.exists()
                 && let Err(err) = cfg.borrow().save(&path)
             {
-                tracing::warn!(%err, path = %path.display(), "failed to create default config file");
+                let safe_err = redact_error_for_log(&err.to_string(), false);
+                tracing::warn!(err = %safe_err, "failed to create default config file");
+                if let Some(row) = row_weak.upgrade() {
+                    row.set_subtitle("Failed to open configuration file");
+                }
                 return;
             }
             let file = gtk4::gio::File::for_path(&path);
             let launcher = gtk4::FileLauncher::new(Some(&file));
             let parent_win = parent_weak.upgrade();
+            let row_weak = row_weak.clone();
             launcher.launch(
                 parent_win.as_ref(),
                 gtk4::gio::Cancellable::NONE,
-                |res| {
+                move |res| {
                     if let Err(err) = res {
-                        tracing::warn!(%err, "failed to open config.toml");
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(err = %safe_err, "failed to open config.toml");
+                        if let Some(row) = row_weak.upgrade() {
+                            row.set_subtitle("Failed to open configuration file");
+                        }
                     }
                 },
             );

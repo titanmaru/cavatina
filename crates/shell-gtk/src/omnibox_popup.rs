@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use browser_core::omnibox::{OmniboxSuggestion, SuggestionSource, rank_suggestions};
-use browser_core::{Bookmark, HistoryEntry, Storage};
+use browser_core::{Bookmark, HistoryEntry, Storage, redact_error_for_log};
 use gtk4::prelude::*;
 
 const MAX_SUGGESTIONS: usize = 7;
@@ -294,10 +294,27 @@ impl OmniboxAutocomplete {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                if let Err(err) = (inner.on_clear_history)() {
-                    tracing::warn!(%err, "failed to clear history from omnibox dropdown");
-                }
-                Self { inner }.refresh_suggestions();
+                let controller = Self {
+                    inner: Rc::clone(&inner),
+                };
+                controller.dismiss();
+                let weak_confirm = Rc::downgrade(&inner);
+                crate::prefs_ui::confirm_destructive_action(
+                    &inner.omnibox,
+                    "Clear browsing history?",
+                    "This removes all saved visit history and session snapshots. Open tabs stay open.",
+                    "Clear History",
+                    move || {
+                        let Some(inner) = weak_confirm.upgrade() else {
+                            return;
+                        };
+                        if let Err(err) = (inner.on_clear_history)() {
+                            let safe_err = redact_error_for_log(&err.to_string(), false);
+                            tracing::warn!(err = %safe_err, "failed to clear history from omnibox dropdown");
+                        }
+                        Self { inner }.refresh_suggestions();
+                    },
+                );
             });
 
             let key_ctrl = gtk4::EventControllerKey::new();
@@ -380,6 +397,11 @@ impl OmniboxAutocomplete {
             .borrow()
             .get(idx)
             .map(|item| item.url.clone())
+    }
+
+    /// Returns `true` when the autocomplete dropdown popover is currently visible.
+    pub fn is_open(&self) -> bool {
+        self.inner.popover.is_visible()
     }
 
     /// Hides the autocomplete dropdown and resets selection.
@@ -536,6 +558,7 @@ impl OmniboxAutocomplete {
             remove_btn.set_valign(gtk4::Align::Center);
             remove_btn.set_can_focus(false);
             remove_btn.set_tooltip_text(Some("Remove from history"));
+            remove_btn.update_property(&[gtk4::accessible::Property::Label("Remove from history")]);
 
             let weak = Rc::downgrade(&self.inner);
             remove_btn.connect_clicked(move |_| {
@@ -543,7 +566,8 @@ impl OmniboxAutocomplete {
                     return;
                 };
                 if let Err(err) = inner.storage.delete_history_entry(history_id) {
-                    tracing::warn!(%err, "failed to delete history entry from omnibox");
+                    let safe_err = redact_error_for_log(&err.to_string(), false);
+                    tracing::warn!(err = %safe_err, "failed to delete history entry from omnibox");
                 }
                 Self { inner }.refresh_suggestions();
             });

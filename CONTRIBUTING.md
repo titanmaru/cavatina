@@ -27,6 +27,7 @@ Run formatting, clippy, JS syntax check, and tests across the workspace:
 ```bash
 cargo fmt --all -- --check
 node --check crates/shell-gtk/src/webauthn_shim.js
+desktop-file-validate assets/dev.titanmaru.Cavatina.desktop
 just check
 ```
 
@@ -34,8 +35,15 @@ If you do not have `just` or `cargo-nextest` installed:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+For dependency, license, advisory, and unused-dependency hygiene checks (prefer installing via `mise`):
+
+```bash
+mise use -g cargo-audit cargo-deny "cargo:cargo-machete"
+just check-hygiene
 ```
 
 For `browser-core`-only changes on machines without GTK/WebKit headers:

@@ -108,3 +108,34 @@ popover.cavatina-omnibox-popup > contents {
 .cavatina-recovery-page {
     background-color: @window_bg_color;
 }
+
+/* Subtle Private window chrome identification */
+.cavatina-private-window headerbar {
+    background-color: alpha(@accent_bg_color, 0.08);
+}
+
+.cavatina-private-window entry.cavatina-omnibox {
+    border-color: alpha(@accent_color, 0.32);
+}
+
+/* High Contrast accessibility overrides */
+.cavatina-high-contrast entry.cavatina-omnibox {
+    border-color: alpha(@window_fg_color, 0.55);
+}
+
+.cavatina-high-contrast entry.cavatina-omnibox:focus-within {
+    border-width: 2px;
+    border-color: @accent_color;
+}
+
+.cavatina-high-contrast entry.cavatina-omnibox placeholder {
+    color: alpha(@window_fg_color, 0.72);
+}
+
+.cavatina-high-contrast .cavatina-hover-pill,
+.cavatina-high-contrast .cavatina-find-bar,
+.cavatina-high-contrast .cavatina-permission-bar,
+.cavatina-high-contrast .cavatina-side-panel,
+.cavatina-high-contrast .cavatina-private-badge {
+    border-color: alpha(@window_fg_color, 0.55);
+}

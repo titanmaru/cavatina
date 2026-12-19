@@ -17,14 +17,14 @@ Use this skill whenever editing `crates/shell-gtk/src/` (windows, tabs, menus, o
 
 ## 2. WebKitGTK 2.52 & GTK 4.22 Invariants (Do Not Regress)
 - **Renderer (`main.rs`):** Keep the zero-`unsafe` one-shot `CommandExt::exec` defaulting `GSK_RENDERER=gl` on Linux unless explicitly set in env (avoids Mesa ANV + WebKitGTK Vulkan DMA-BUF black-triangle corruption on Intel Meteor Lake/Arc).
-- **Sticky/fixed scroll smoothness (`window.rs`):** In `configure_webview_settings`, keep `HardwareAccelerationPolicy::Always`, `enable_smooth_scrolling(true)`, `AcceleratedCompositingForFixedPosition = true`, and `ThreadedScrolling = false` (eliminates WebKitGTK 2.52 `ScrollingTreeCoordinated` sticky-header flicker under Wayland fractional scaling).
-- **Memory pressure order (`window.rs`):** Always call `set_strict_threshold(0.85)` **before** `set_conservative_threshold(0.6)` (default strict is `0.5`, which triggers a GLib `CRITICAL` assertion if conservative is set first).
-- **Clean WebView teardown (`window.rs`):** On `connect_close_page` and hibernation, clear `entry.webview`, drop `session_state` on close, and remove box children so GPU DMA-BUF textures release cleanly.
+- **Sticky/fixed scroll smoothness (`window/webview.rs`):** In `configure_webview_settings`, keep `HardwareAccelerationPolicy::Always`, `enable_smooth_scrolling(true)`, `AcceleratedCompositingForFixedPosition = true`, and `ThreadedScrolling = false` (eliminates WebKitGTK 2.52 `ScrollingTreeCoordinated` sticky-header flicker under Wayland fractional scaling).
+- **Memory pressure order (`window/webview.rs`):** Always call `set_strict_threshold(0.85)` **before** `set_conservative_threshold(0.6)` (default strict is `0.5`, which triggers a GLib `CRITICAL` assertion if conservative is set first).
+- **Clean WebView teardown (`window/tabs.rs` & `window/lifecycle.rs`):** On `connect_close_page`, hibernation, and window `connect_destroy`, clear `entry.webview`, drop `session_state` on close, disconnect global signal handlers, and remove box children so GPU DMA-BUF textures release cleanly.
 - **Pango markup safety:** Always set `.use_markup(false)` on `AdwActionRow` displaying dynamic titles, URLs, or file paths; escape `&amp;` in static markup titles (`AdwPreferencesGroup`).
 - **BiDi / control stripping:** Strip `char::is_control()` and Unicode BiDi/BOM chars (`\u{202A}..=\u{202E}`, `\u{2066}..=\u{2069}`, `\u{200E}`, `\u{200F}`, `\u{061C}`, `\u{FEFF}`) before displaying untrusted page titles, URLs, filenames, or permission origins.
 
 ## 3. Multi-Window, Recovery & Private Mode Rules
-- **`SessionCoordinator` (`window.rs` + `main.rs`):**
+- **`SessionCoordinator` (`window/session.rs` + `lib.rs`):**
   - `initialize_on_startup()` runs once in `app.connect_startup` (primary instance only); `mark_clean_shutdown()` runs in `app.connect_shutdown` and `quit_application()`.
   - Route external `GApplication::open` URLs via `session_coord.open_url_in_normal_window()` — never cache a single `primary_opener` that leaks closed windows.
   - Filter `is_recovery == true` tabs out of `save_normal_windows_snapshot()` via `workspace_without_recovery_tabs()`.
@@ -36,7 +36,7 @@ Use this skill whenever editing `crates/shell-gtk/src/` (windows, tabs, menus, o
   - Zero session writes and hide *Reopen Last Session* from Private `≡` menu and `Ctrl+K`.
   - Zero per-site zoom writes to `site_prefs`.
 - **History deletion sync:**
-  - Clearing all history (from `prefs_ui.rs`, `side_panel.rs`, or `omnibox_popup.rs`) must call `Storage::clear_history_and_last_session()`.
+  - Clearing all history (from `prefs_ui.rs`, `side_panel.rs`, or `omnibox_popup.rs`) must call `SessionCoordinator::clear_browsing_history()` (`Storage::clear_history_and_sessions()`).
   - Deleting a single history item must delete by exact SQLite `id` (`delete_history_entry(id)`), not sanitized display URL.
 
 ## 4. GTK4 `RefCell` & Signal Safety
