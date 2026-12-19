@@ -7,8 +7,29 @@ check-core:
 
 # Check full workspace (requires libgtk-4-dev and libwebkitgtk-6.0-dev)
 check:
-    cargo clippy --all-targets -- -D warnings
-    cargo nextest run
+    cargo fmt --all -- --check
+    node --check crates/shell-gtk/src/webauthn_shim.js
+    desktop-file-validate assets/dev.titanmaru.Cavatina.desktop
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo nextest run --locked
+
+# Run Rust dependency, license, advisory, and unused-dependency checks
+check-hygiene:
+    @for tool in cargo-audit cargo-deny cargo-machete; do \
+        if ! command -v "$$tool" >/dev/null 2>&1; then \
+            echo "missing $$tool — install with: mise use -g cargo-audit cargo-deny cargo:cargo-machete"; \
+            exit 1; \
+        fi; \
+    done
+    cargo audit
+    cargo deny check
+    cargo machete crates
+
+# Inspect installed WebKitGTK/GTK4/libadwaita versions and pending Ubuntu security updates
+check-webkit-security:
+    pkg-config --modversion gtk4 libadwaita-1 webkitgtk-6.0
+    @apt list --upgradable 2>/dev/null | grep -E 'webkit|gtk-4|libadwaita' || echo "No pending webkit/gtk4/libadwaita apt upgrades."
+    @echo "Ubuntu USN feed: https://ubuntu.com/security/notices?package=webkit2gtk"
 
 # Run the browser (optimized release build for snappy UI; defaults GSK_RENDERER=gl for Mesa/Wayland stability)
 run:
