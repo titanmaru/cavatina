@@ -7,6 +7,65 @@ const SPEED_DIAL_TEMPLATE: &str = include_str!("../speeddial.html");
 
 thread_local! {
     static WEBKIT_RUNTIME_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+    static NORMAL_COOKIES_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn should_configure_persistent_cookies(is_private: bool) -> bool {
+    !is_private
+}
+
+pub(super) fn prepare_normal_cookie_storage_path(
+    data_dir: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let cookie_dir = data_dir.join("cookies");
+    std::fs::create_dir_all(&cookie_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cookie_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(cookie_dir.join("cookies.sqlite"))
+}
+
+pub(super) fn configure_normal_cookie_storage_once(is_private: bool) {
+    if !should_configure_persistent_cookies(is_private) {
+        return;
+    }
+    if NORMAL_COOKIES_INITIALIZED.with(Cell::get) {
+        return;
+    }
+
+    let data_dir = match Config::default_data_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(err = %safe_err, "failed to resolve data directory for cookie storage");
+            return;
+        }
+    };
+    let cookie_path = match prepare_normal_cookie_storage_path(&data_dir) {
+        Ok(path) => path,
+        Err(err) => {
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(err = %safe_err, "failed to prepare persistent cookie directory");
+            return;
+        }
+    };
+    let Some(session) = webkit6::NetworkSession::default() else {
+        tracing::warn!("default WebKit NetworkSession unavailable for persistent cookie storage");
+        return;
+    };
+    let Some(cookie_mgr) = session.cookie_manager() else {
+        tracing::warn!("WebKit CookieManager unavailable for persistent cookie storage");
+        return;
+    };
+
+    cookie_mgr.set_persistent_storage(
+        &cookie_path.to_string_lossy(),
+        webkit6::CookiePersistentStorage::Sqlite,
+    );
+    NORMAL_COOKIES_INITIALIZED.with(|flag| flag.set(true));
+    tracing::info!("configured persistent WebKit SQLite cookie storage");
 }
 
 pub(super) fn init_webkit_once(storage: &Rc<Storage>) {
@@ -978,5 +1037,37 @@ mod tests {
     fn private_window_never_reads_saved_site_zoom() {
         assert!(should_apply_saved_site_zoom(false));
         assert!(!should_apply_saved_site_zoom(true));
+    }
+
+    #[test]
+    fn should_configure_persistent_cookies_excludes_private_mode() {
+        assert!(should_configure_persistent_cookies(false));
+        assert!(!should_configure_persistent_cookies(true));
+    }
+
+    #[test]
+    fn prepare_normal_cookie_storage_path_creates_0700_dir_and_sqlite_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp_root = std::env::temp_dir().join(format!(
+            "cavatina-cookie-path-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let cookie_path = prepare_normal_cookie_storage_path(&temp_root)?;
+        let expected_dir = temp_root.join("cookies");
+        assert_eq!(cookie_path, expected_dir.join("cookies.sqlite"));
+        assert!(expected_dir.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&expected_dir)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+        Ok(())
     }
 }

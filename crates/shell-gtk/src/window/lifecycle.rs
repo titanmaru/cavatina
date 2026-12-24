@@ -158,8 +158,12 @@ pub fn run_gtk_window_lifecycle_check() -> Result<(), Box<dyn std::error::Error>
                 let storage = Rc::new(Storage::open_in_memory().map_err(|e| e.to_string())?);
                 let coord = Rc::new(SessionCoordinator::new(Rc::clone(&storage)));
 
-                // Warm up WebKit/GTK one-time caches with one Normal + one Private cycle.
-                for mode in [WindowMode::Normal, WindowMode::Private] {
+                // Warm up Private BEFORE Normal so we can verify Private-only cold launches
+                // never create Normal persistent cookie storage, while Normal launches do.
+                let data_dir = Config::default_data_dir().map_err(|e| e.to_string())?;
+                let cookie_dir = data_dir.join("cookies");
+                let cookie_db = cookie_dir.join("cookies.sqlite");
+                for mode in [WindowMode::Private, WindowMode::Normal] {
                     let (win, opener) = build_window_with_startup(
                         app,
                         Rc::clone(&config),
@@ -175,6 +179,39 @@ pub fn run_gtk_window_lifecycle_check() -> Result<(), Box<dyn std::error::Error>
                     drop(opener);
                     drop(win);
                     drain_main_context(6);
+
+                    if mode == WindowMode::Private && cookie_dir.exists() {
+                        return Err(
+                            "Private-only launch must not create Normal cookies directory".into(),
+                        );
+                    }
+                    if mode == WindowMode::Normal {
+                        if !cookie_dir.is_dir() {
+                            return Err("Normal launch did not create cookies directory".into());
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let perm = std::fs::metadata(&cookie_dir)
+                                .map_err(|e| e.to_string())?
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            if perm != 0o700 {
+                                return Err(format!(
+                                    "Normal cookies directory mode was {perm:#o}, expected 0o700"
+                                ));
+                            }
+                        }
+                        if !cookie_db.exists() {
+                            return Err(
+                                "Normal launch did not materialize cookies/cookies.sqlite".into(),
+                            );
+                        }
+                        eprintln!(
+                            "COOKIE_STORAGE_CHECK: private_created_dir=false normal_dir_mode=0700 sqlite_exists=true"
+                        );
+                    }
                 }
 
                 let rss_baseline = read_vm_rss_kib().unwrap_or(0);

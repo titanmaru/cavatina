@@ -40,7 +40,10 @@ use actions::{wire_app_menu, wire_nav_controls, wire_shield_popover, wire_shortc
 use lifecycle::{wire_hibernation_timer, wire_window_lifecycle};
 use session::{attach_recovery_page, restore_window_session};
 use tabs::{navigate_active_tab, open_new_tab, wire_tab_context_menu, wire_tab_view};
-use webview::{extract_domain, init_webkit_once, is_allowed_web_navigation_uri};
+use webview::{
+    configure_normal_cookie_storage_once, extract_domain, init_webkit_once,
+    is_allowed_web_navigation_uri,
+};
 
 const DEFAULT_WIDTH: i32 = 1280;
 const DEFAULT_HEIGHT: i32 = 820;
@@ -255,6 +258,7 @@ fn build_window_with_startup(
     let is_private = mode == WindowMode::Private;
 
     init_webkit_once(&storage);
+    configure_normal_cookie_storage_once(is_private);
 
     let network_session = if is_private {
         let ephemeral = webkit6::NetworkSession::new_ephemeral();
