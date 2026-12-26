@@ -17,6 +17,12 @@ fn should_configure_persistent_cookies(is_private: bool) -> bool {
 pub(super) fn prepare_normal_cookie_storage_path(
     data_dir: &std::path::Path,
 ) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let cookie_dir = data_dir.join("cookies");
     std::fs::create_dir_all(&cookie_dir)?;
     #[cfg(unix)]
@@ -60,10 +66,12 @@ pub(super) fn configure_normal_cookie_storage_once(is_private: bool) {
         return;
     };
 
-    cookie_mgr.set_persistent_storage(
-        &cookie_path.to_string_lossy(),
-        webkit6::CookiePersistentStorage::Sqlite,
-    );
+    let Some(cookie_path_str) = cookie_path.to_str() else {
+        tracing::warn!("persistent cookie storage path is not valid UTF-8; skipping setup");
+        return;
+    };
+
+    cookie_mgr.set_persistent_storage(cookie_path_str, webkit6::CookiePersistentStorage::Sqlite);
     NORMAL_COOKIES_INITIALIZED.with(|flag| flag.set(true));
     tracing::info!("configured persistent WebKit SQLite cookie storage");
 }
@@ -1063,6 +1071,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let data_mode = std::fs::metadata(&temp_root)?.permissions().mode() & 0o777;
+            assert_eq!(data_mode, 0o700);
             let mode = std::fs::metadata(&expected_dir)?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
         }

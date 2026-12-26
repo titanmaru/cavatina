@@ -39,7 +39,7 @@ Thin GTK4 + `libadwaita` + WebKitGTK 6.0 presentation layer:
 - `src/window/` — Decomposed browser window modules:
   - `mod.rs` — Core types (`WindowMode`, `WindowUrlOpener`, `WindowWeak`, `UiRefs`, `TabEntry`, `BrowserState`), window assembly, shared helpers, and `pub use` re-exports.
   - `session.rs` — `SessionCoordinator`, multi-window tracking, live session snapshots, crash recovery, atomic clear-history hooks, and external URL routing.
-  - `webview.rs` — WebKit runtime/settings, `cavatina://` scheme (`speeddial.html`), zoom, navigation & download policy, and WebView signals.
+  - `webview.rs` — WebKit runtime/settings, persistent Normal SQLite cookie storage (`<data_dir>/cookies/cookies.sqlite` in `0700` dir; Private-only launches remain ephemeral), `cavatina://` scheme (`speeddial.html`), zoom, navigation & download policy, and WebView signals.
   - `tabs.rs` — Tab context menu, `AdwTabView` wiring, hibernation/wake, tab switching, and navigation.
   - `actions.rs` — Shield popover, nav controls, app menu, shortcuts, quick switcher, preferences/window spawning, URL copy, and print.
   - `lifecycle.rs` — Hibernation sweep timer, deterministic `connect_destroy` teardown (unsubscribing timers, `StyleManager`, `AdblockManager`, and global controllers), and `run_gtk_window_lifecycle_check`.
