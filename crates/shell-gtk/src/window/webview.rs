@@ -117,7 +117,8 @@ fn render_speed_dial_html(storage: &Storage) -> String {
     let bookmarks = match storage.list_speed_dial() {
         Ok(list) => list,
         Err(err) => {
-            tracing::warn!(%err, "failed to load speed dial bookmarks");
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(err = %safe_err, "failed to load speed dial bookmarks");
             Vec::new()
         }
     };
@@ -131,13 +132,15 @@ fn render_speed_dial_html(storage: &Storage) -> String {
             continue;
         }
         let escaped_url = escape_html(&bookmark.url);
-        let title_source = if bookmark.title.trim().is_empty() {
-            extract_domain(&bookmark.url)
+        let cleaned_title = strip_unsafe_display_chars(&bookmark.title);
+        let cleaned_domain = strip_unsafe_display_chars(extract_domain(&bookmark.url));
+        let title_source = if cleaned_title.trim().is_empty() {
+            cleaned_domain.as_str()
         } else {
-            bookmark.title.as_str()
+            cleaned_title.trim()
         };
         let escaped_title = escape_html(title_source);
-        let escaped_domain = escape_html(extract_domain(&bookmark.url));
+        let escaped_domain = escape_html(&cleaned_domain);
         out.push_str("<a class=\"card\" href=\"");
         out.push_str(&escaped_url);
         out.push_str("\"><div class=\"card-title\">");
@@ -238,11 +241,13 @@ pub(super) fn spawn_tab_webview(
     state: &Rc<RefCell<BrowserState>>,
     ui: &Rc<UiRefs>,
 ) -> webkit6::WebView {
+    let committed_origin = crate::webauthn::CommittedOriginState::new();
     let webview = crate::webauthn::create_webauthn_webview(
         &ui.window,
         &ui.adblock,
         ui.network_session.as_ref(),
         ui.is_private,
+        &committed_origin,
     );
     webview.set_vexpand(true);
     webview.set_hexpand(true);
@@ -251,7 +256,15 @@ pub(super) fn spawn_tab_webview(
         configure_webview_settings(&settings);
     }
 
-    connect_webview_signals(tab_id, tab_page, &webview, trusted_uri, state, ui);
+    connect_webview_signals(
+        tab_id,
+        tab_page,
+        &webview,
+        trusted_uri,
+        &committed_origin,
+        state,
+        ui,
+    );
     webview
 }
 
@@ -367,11 +380,20 @@ fn should_autoclose_download_tab(
     !committed_document && !can_go_back && n_pages > 1
 }
 
+fn is_internal_reload_or_history(nav_type: webkit6::NavigationType, uri: &str) -> bool {
+    uri.starts_with("cavatina://")
+        && matches!(
+            nav_type,
+            webkit6::NavigationType::BackForward | webkit6::NavigationType::Reload
+        )
+}
+
 pub(super) fn connect_webview_signals(
     tab_id: TabId,
     tab_page: &adw::TabPage,
     webview: &webkit6::WebView,
     trusted_uri: &Rc<RefCell<Option<String>>>,
+    committed_origin: &crate::webauthn::CommittedOriginState,
     state: &Rc<RefCell<BrowserState>>,
     ui: &Rc<UiRefs>,
 ) {
@@ -386,13 +408,31 @@ pub(super) fn connect_webview_signals(
 
     {
         let weak = weak.clone();
+        let committed_for_perm = committed_origin.clone();
         webview.connect_permission_request(move |view, request| {
             let Some(ui) = weak.ui() else {
                 request.deny();
                 return true;
             };
-            let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
-            ui.permission_bar.handle_request(tab_id, &uri, request)
+            let live_uri = view.uri().map(|u| u.to_string());
+            let uri = committed_for_perm.authoritative_uri(live_uri.as_deref());
+            let Some(expected_origin) = crate::permissions::extract_permission_origin(&uri) else {
+                request.deny();
+                return true;
+            };
+            let committed_for_verify = committed_for_perm.clone();
+            let view_weak = view.downgrade();
+            let verify: crate::permissions::OriginVerifier = Rc::new(move || {
+                let Some(v) = view_weak.upgrade() else {
+                    return false;
+                };
+                let current_live = v.uri().map(|u| u.to_string());
+                let current_uri = committed_for_verify.authoritative_uri(current_live.as_deref());
+                crate::permissions::extract_permission_origin(&current_uri).as_deref()
+                    == Some(expected_origin.as_str())
+            });
+            ui.permission_bar
+                .handle_request_with_verifier(tab_id, &uri, request, Some(verify))
         });
     }
 
@@ -503,6 +543,11 @@ pub(super) fn connect_webview_signals(
                             &state_reload,
                             &ui_reload,
                         );
+                        if ui_reload.tab_view.selected_page().as_ref()
+                            == Some(&entry_reload.tab_page)
+                        {
+                            ui_reload.permission_bar.set_active_tab(Some(tab_id));
+                        }
                         wv.grab_focus();
                         sync_nav_buttons(&wv, &ui_reload);
                     }
@@ -548,24 +593,100 @@ pub(super) fn connect_webview_signals(
     }
 
     let committed_document = Rc::new(Cell::new(false));
+    let last_origin: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
     {
         let committed_document = Rc::clone(&committed_document);
+        let committed_for_load = committed_origin.clone();
+        let last_origin = Rc::clone(&last_origin);
         let weak = weak.clone();
+        let tab_page_weak = tab_page.downgrade();
         webview.connect_load_changed(move |view, event| {
-            let Some(ui) = weak.ui() else {
+            let Some((state, ui)) = weak.upgrade() else {
                 return;
             };
-            if event == webkit6::LoadEvent::Started {
-                let uri = view.uri().map(|u| u.to_string());
-                sync_webview_adblock_for_uri(&ui, view, uri.as_deref());
-            } else if event == webkit6::LoadEvent::Committed {
-                committed_document.set(true);
-                if should_apply_saved_site_zoom(ui.is_private)
-                    && let Some(uri) = view.uri()
-                {
-                    apply_saved_site_zoom(view, &ui.storage, uri.as_str());
+            match event {
+                webkit6::LoadEvent::Started => {
+                    committed_for_load.on_load_started();
+                    let uri = view.uri().map(|u| u.to_string());
+                    sync_webview_adblock_for_uri(&ui, view, uri.as_deref());
                 }
+                webkit6::LoadEvent::Redirected => {
+                    committed_for_load.on_load_redirected();
+                }
+                webkit6::LoadEvent::Committed => {
+                    committed_document.set(true);
+                    let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+                    committed_for_load.on_load_committed(&uri);
+
+                    let current_origin = url::Url::parse(&uri)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization());
+                    let origin_changed = {
+                        let mut prev = last_origin.borrow_mut();
+                        let changed = prev.is_some() && *prev != current_origin;
+                        *prev = current_origin;
+                        changed
+                    };
+                    if origin_changed {
+                        ui.permission_bar.deny_for_tab(tab_id);
+                    }
+                    sync_webview_adblock_for_uri(&ui, view, Some(&uri));
+
+                    if should_apply_saved_site_zoom(ui.is_private) && !uri.is_empty() {
+                        apply_saved_site_zoom(view, &ui.storage, &uri);
+                    }
+
+                    let raw_title = view.title().map(|t| t.to_string()).unwrap_or_default();
+                    let title = display_title_for_uri(&uri, &raw_title);
+                    if let Some(tab_page) = tab_page_weak.upgrade() {
+                        tab_page.set_title(&title);
+                        if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
+                            if !ui.omnibox.has_focus() {
+                                sync_omnibox_for_uri(&ui, &uri);
+                            }
+                            ui.bookmark_btn.sync_for_url(&uri);
+                            sync_shield_button_for_uri(&ui, Some(&uri));
+                            sync_nav_buttons(view, &ui);
+                        }
+                    }
+
+                    let prev_uri = {
+                        let mut st = state.borrow_mut();
+                        let prev_uri = st
+                            .workspace_manager
+                            .active_workspace()
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .map(|t| t.url.clone());
+                        let _ = st.workspace_manager.update_tab(
+                            tab_id,
+                            Some(uri.clone()),
+                            Some(title.clone()),
+                        );
+                        prev_uri
+                    };
+
+                    if should_resume_session_persistence_after_navigation(
+                        ui.is_private,
+                        prev_uri.as_deref(),
+                        &uri,
+                    ) {
+                        ui.session_coord.resume_session_persistence();
+                    }
+
+                    if should_record_history(ui.is_private, &uri)
+                        && let Err(err) = ui.storage.record_visit(&uri, &title, now_unix_secs_i64())
+                    {
+                        let safe_uri = redact_uri_for_log(&uri, false);
+                        let safe_err = redact_error_for_log(&err.to_string(), false);
+                        tracing::warn!(err = %safe_err, uri = %safe_uri, "failed to record visit");
+                    }
+
+                    persist_session_if_normal(&state, &ui);
+                }
+                _ => {}
             }
         });
     }
@@ -665,9 +786,8 @@ pub(super) fn connect_webview_signals(
                     false
                 }
             };
-            let is_history_internal = nav_action.navigation_type()
-                == webkit6::NavigationType::BackForward
-                && uri.starts_with("cavatina://");
+            let is_history_internal =
+                is_internal_reload_or_history(nav_action.navigation_type(), &uri);
 
             if is_trusted || is_history_internal || is_allowed_web_navigation_uri(&uri) {
                 return false;
@@ -680,12 +800,10 @@ pub(super) fn connect_webview_signals(
         });
     }
 
-    let last_origin: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-
     {
         let weak = weak.clone();
         let tab_page_weak = tab_page.downgrade();
-        let last_origin = Rc::clone(&last_origin);
+        let committed_for_uri = committed_origin.clone();
         webview.connect_uri_notify(move |view| {
             let Some((state, ui)) = weak.upgrade() else {
                 return;
@@ -694,22 +812,13 @@ pub(super) fn connect_webview_signals(
                 return;
             };
             let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+            // Only accept non-provisional same-origin URI updates (e.g. SPA pushState)
+            // here; cross-origin navigations are recorded exclusively at LoadEvent::Committed.
+            if !committed_for_uri.on_same_origin_uri_notify(&uri) {
+                return;
+            }
             let raw_title = view.title().map(|t| t.to_string()).unwrap_or_default();
             let title = display_title_for_uri(&uri, &raw_title);
-
-            let current_origin = url::Url::parse(&uri)
-                .ok()
-                .map(|u| u.origin().ascii_serialization());
-            let origin_changed = {
-                let mut prev = last_origin.borrow_mut();
-                let changed = prev.is_some() && *prev != current_origin;
-                *prev = current_origin;
-                changed
-            };
-            if origin_changed {
-                ui.permission_bar.deny_for_tab(tab_id);
-            }
-            sync_webview_adblock_for_uri(&ui, view, Some(&uri));
 
             tab_page.set_title(&title);
 
@@ -830,6 +939,43 @@ fn escape_html(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_cavatina_scheme_allows_reload_and_back_forward_only() {
+        assert!(is_internal_reload_or_history(
+            webkit6::NavigationType::Reload,
+            "cavatina://speeddial"
+        ));
+        assert!(is_internal_reload_or_history(
+            webkit6::NavigationType::BackForward,
+            "cavatina://speeddial"
+        ));
+        assert!(!is_internal_reload_or_history(
+            webkit6::NavigationType::LinkClicked,
+            "cavatina://speeddial"
+        ));
+        assert!(!is_internal_reload_or_history(
+            webkit6::NavigationType::Reload,
+            "file:///etc/passwd"
+        ));
+    }
+
+    #[test]
+    fn render_speed_dial_html_strips_bidi_and_control_chars()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Storage::open_in_memory()?;
+        storage.add_bookmark(
+            "Clean\u{202E}Label\u{0007}",
+            "https://example.com",
+            "",
+            true,
+        )?;
+        let html = render_speed_dial_html(&storage);
+        assert!(html.contains("CleanLabel"));
+        assert!(!html.contains('\u{202E}'));
+        assert!(!html.contains('\u{0007}'));
+        Ok(())
+    }
 
     #[test]
     fn allowed_web_navigation_uris_enforce_scheme_allowlist() {

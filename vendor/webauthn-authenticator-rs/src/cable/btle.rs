@@ -131,30 +131,35 @@ impl Scanner {
         adapter.start_scan(Self::get_scan_filter()).await?;
 
         tokio::spawn(async move {
-            while let Some(event) = events.next().await {
-                if tx.is_closed() {
-                    break;
-                }
-
-                if let CentralEvent::ServiceDataAdvertisement {
-                    id: _,
-                    mut service_data,
-                } = event
-                {
-                    // Service data advertisement events always use the 128-bit
-                    // form, even though they're transmitted in 16-bit form.
-                    //
-                    // bluez doesn't filter properly, so we need to explicitly
-                    // check for service data UUIDs we care about.
-                    if let Some(d) = service_data.remove(&FIDO_CABLE_SERVICE) {
-                        if tx.send(d).await.is_err() {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    maybe_event = events.next() => {
+                        let Some(event) = maybe_event else {
                             break;
-                        }
-                    }
+                        };
+                        if let CentralEvent::ServiceDataAdvertisement {
+                            id: _,
+                            mut service_data,
+                        } = event
+                        {
+                            // Service data advertisement events always use the 128-bit
+                            // form, even though they're transmitted in 16-bit form.
+                            //
+                            // bluez doesn't filter properly, so we need to explicitly
+                            // check for service data UUIDs we care about.
+                            if let Some(d) = service_data.remove(&FIDO_CABLE_SERVICE) {
+                                if tx.send(d).await.is_err() {
+                                    break;
+                                }
+                            }
 
-                    if let Some(d) = service_data.remove(&GOOGLE_CABLE_SERVICE) {
-                        if tx.send(d).await.is_err() {
-                            break;
+                            if let Some(d) = service_data.remove(&GOOGLE_CABLE_SERVICE) {
+                                if tx.send(d).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }

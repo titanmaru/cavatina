@@ -1,10 +1,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use browser_core::TabId;
+use gtk4::glib;
 use gtk4::prelude::*;
 use webkit6::prelude::*;
+
+const SUPERSEDED_ALLOW_COOLDOWN: Duration = Duration::from_millis(300);
+
+/// Optional callback invoked when the user clicks Allow, returning `false` to fail closed
+/// if the tab's authoritative committed origin changed while the prompt was visible.
+pub type OriginVerifier = Rc<dyn Fn() -> bool>;
 
 /// Supported browser permission categories surfaced in Cavatina's quiet permission banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +184,8 @@ struct PendingPermission {
     origin: String,
     kind: PermissionKind,
     request: webkit6::PermissionRequest,
+    verify_origin: Option<OriginVerifier>,
+    allow_enabled_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -188,6 +198,8 @@ struct PermissionBarInner {
     revealer: gtk4::Revealer,
     icon: gtk4::Image,
     label: gtk4::Label,
+    allow_btn: gtk4::Button,
+    cooldown_source: RefCell<Option<glib::SourceId>>,
     state: RefCell<PermissionState>,
 }
 
@@ -278,11 +290,24 @@ impl PermissionBar {
         revealer.set_child(Some(&container));
 
         let inner = Rc::new(PermissionBarInner {
-            revealer,
+            revealer: revealer.clone(),
             icon,
             label,
+            allow_btn: allow_btn.clone(),
+            cooldown_source: RefCell::new(None),
             state: RefCell::new(PermissionState::default()),
         });
+
+        {
+            let weak_destroy = Rc::downgrade(&inner);
+            revealer.connect_destroy(move |_| {
+                if let Some(inner) = weak_destroy.upgrade()
+                    && let Some(src) = inner.cooldown_source.borrow_mut().take()
+                {
+                    src.remove();
+                }
+            });
+        }
 
         let weak_deny = Rc::downgrade(&inner);
         deny_btn.connect_clicked(move |_| {
@@ -306,14 +331,18 @@ impl PermissionBar {
         &self.inner.revealer
     }
 
-    /// Handles an incoming WebKit `permission-request` signal for `tab_id`.
+    /// Handles an incoming WebKit `permission-request` signal for `tab_id` with an optional
+    /// authoritative origin verifier invoked when the user clicks Allow.
     ///
     /// Always returns `true` so WebKit never falls back to default dialogs.
-    pub fn handle_request(
+    /// Superseding an already-visible prompt on the active tab triggers a brief Allow cooldown
+    /// to prevent accidental clickjacking / tap-through grants.
+    pub fn handle_request_with_verifier(
         &self,
         tab_id: TabId,
         uri: &str,
         request: &webkit6::PermissionRequest,
+        verify_origin: Option<OriginVerifier>,
     ) -> bool {
         let Some(origin) = extract_permission_origin(uri) else {
             tracing::debug!(?tab_id, "denying permission request for disallowed origin");
@@ -327,16 +356,23 @@ impl PermissionBar {
             return true;
         };
 
-        let superseded = {
+        let (superseded, trigger_cooldown) = {
             let mut state = self.inner.state.borrow_mut();
-            state.pending.insert(
+            let was_active_prompt =
+                state.active_tab == Some(tab_id) && state.pending.contains_key(&tab_id);
+            let allow_enabled_at =
+                was_active_prompt.then(|| Instant::now() + SUPERSEDED_ALLOW_COOLDOWN);
+            let old = state.pending.insert(
                 tab_id,
                 PendingPermission {
                     origin,
                     kind,
                     request: request.clone(),
+                    verify_origin,
+                    allow_enabled_at,
                 },
-            )
+            );
+            (old, was_active_prompt)
         };
 
         // Drop RefCell borrow before calling into WebKit to avoid re-entrancy panics.
@@ -344,8 +380,27 @@ impl PermissionBar {
             old.request.deny();
         }
 
+        if trigger_cooldown {
+            self.start_allow_cooldown();
+        }
+
         self.refresh_banner();
         true
+    }
+
+    fn start_allow_cooldown(&self) {
+        if let Some(src) = self.inner.cooldown_source.borrow_mut().take() {
+            src.remove();
+        }
+        self.inner.allow_btn.set_sensitive(false);
+        let weak = Rc::downgrade(&self.inner);
+        let source_id = glib::timeout_add_local_once(SUPERSEDED_ALLOW_COOLDOWN, move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.cooldown_source.borrow_mut().take();
+                inner.allow_btn.set_sensitive(true);
+            }
+        });
+        *self.inner.cooldown_source.borrow_mut() = Some(source_id);
     }
 
     /// Updates the currently visible tab and synchronizes banner visibility to its pending request.
@@ -380,6 +435,20 @@ impl PermissionBar {
     }
 
     fn resolve_active(&self, allow: bool) {
+        if allow {
+            let in_cooldown = {
+                let state = self.inner.state.borrow();
+                state
+                    .active_tab
+                    .and_then(|tab_id| state.pending.get(&tab_id))
+                    .and_then(|pending| pending.allow_enabled_at)
+                    .is_some_and(|enabled_at| Instant::now() < enabled_at)
+            };
+            if in_cooldown {
+                return;
+            }
+        }
+
         let resolved = {
             let mut state = self.inner.state.borrow_mut();
             state
@@ -389,7 +458,13 @@ impl PermissionBar {
 
         if let Some(pending) = resolved {
             if allow {
-                pending.request.allow();
+                let origin_ok = pending.verify_origin.as_ref().is_none_or(|verify| verify());
+                if origin_ok {
+                    pending.request.allow();
+                } else {
+                    tracing::warn!("denying permission grant after authoritative origin changed");
+                    pending.request.deny();
+                }
             } else {
                 pending.request.deny();
             }
@@ -408,15 +483,22 @@ impl PermissionBar {
                     (
                         pending.kind,
                         format_permission_prompt(&pending.origin, pending.kind),
+                        pending.allow_enabled_at,
                     )
                 })
         };
 
-        if let Some((kind, prompt)) = display {
+        if let Some((kind, prompt, allow_enabled_at)) = display {
+            let cooling_down = allow_enabled_at.is_some_and(|t| Instant::now() < t);
+            self.inner.allow_btn.set_sensitive(!cooling_down);
             self.inner.icon.set_icon_name(Some(kind.icon_name()));
             self.inner.label.set_text(&prompt);
             self.inner.revealer.set_reveal_child(true);
         } else {
+            if let Some(src) = self.inner.cooldown_source.borrow_mut().take() {
+                src.remove();
+            }
+            self.inner.allow_btn.set_sensitive(true);
             self.inner.revealer.set_reveal_child(false);
         }
     }

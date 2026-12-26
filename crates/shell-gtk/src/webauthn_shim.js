@@ -458,6 +458,37 @@
     }
   }
 
+  function raceWithAbortSignal(promise, signal) {
+    if (!signal) {
+      return promise;
+    }
+    if (signal.aborted) {
+      return Promise.reject(
+        signal.reason ||
+          new DomExceptionCtor("The operation was aborted.", "AbortError")
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(
+          signal.reason ||
+            new DomExceptionCtor("The operation was aborted.", "AbortError")
+        );
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
+    });
+  }
+
   function installCredentialsContainer() {
     if (!navigator.credentials) {
       defineProp(navigator, "credentials", {
@@ -487,10 +518,13 @@
               new DomExceptionCtor("The operation was aborted.", "AbortError")
             );
           }
-          const reply = await postBridgeMessage({
-            op: "create",
-            publicKey: serializeCreateOptions(options.publicKey),
-          });
+          const reply = await raceWithAbortSignal(
+            postBridgeMessage({
+              op: "create",
+              publicKey: serializeCreateOptions(options.publicKey),
+            }),
+            options.signal
+          );
           return buildRegistrationCredential(reply);
         }
         if (origCreate) {
@@ -520,10 +554,13 @@
               new DomExceptionCtor("The operation was aborted.", "AbortError")
             );
           }
-          const reply = await postBridgeMessage({
-            op: "get",
-            publicKey: serializeGetOptions(options.publicKey),
-          });
+          const reply = await raceWithAbortSignal(
+            postBridgeMessage({
+              op: "get",
+              publicKey: serializeGetOptions(options.publicKey),
+            }),
+            options.signal
+          );
           return buildAssertionCredential(reply);
         }
         if (origGet) {

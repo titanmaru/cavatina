@@ -202,6 +202,13 @@ fn fetch_filter_list_body(
             continue;
         }
 
+        if !(200..300).contains(&status) {
+            let safe_url = crate::redact::redact_uri_for_log(current.as_str(), false);
+            return Err(CoreError::InvalidState(format!(
+                "filter list {safe_url} returned HTTP status {status}"
+            )));
+        }
+
         return response
             .body_mut()
             .with_config()
@@ -252,6 +259,45 @@ fn baseline_rule_lines() -> Vec<String> {
         .collect()
 }
 
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_benchmarking = o[0] == 198 && (18..=19).contains(&o[1]);
+    let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+    let is_documentation = (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113);
+    let is_reserved = o[0] >= 240;
+
+    !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !is_cgnat
+        && !is_benchmarking
+        && !is_ietf_protocol
+        && !is_documentation
+        && !is_reserved
+}
+
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let segs = ip.segments();
+    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    !ip.is_loopback()
+        && !ip.is_unicast_link_local()
+        && !ip.is_unique_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_documentation
+        && !is_discard
+}
+
 fn validate_https_filter_url(raw_url: &str) -> crate::Result<Url> {
     let safe_url = crate::redact::redact_uri_for_log(raw_url, false);
     let parsed = Url::parse(raw_url).map_err(|err| {
@@ -263,29 +309,20 @@ fn validate_https_filter_url(raw_url: &str) -> crate::Result<Url> {
         )));
     }
     match parsed.host() {
-        Some(url::Host::Domain(domain))
-            if !domain.is_empty()
-                && !domain.eq_ignore_ascii_case("localhost")
-                && !domain.to_ascii_lowercase().ends_with(".localhost") =>
-        {
+        Some(url::Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty()
+                || normalized == "localhost"
+                || normalized.ends_with(".localhost")
+            {
+                return Err(CoreError::InvalidState(format!(
+                    "filter list URL host is missing or non-public: {safe_url}"
+                )));
+            }
             Ok(parsed)
         }
-        Some(url::Host::Ipv4(ip))
-            if !ip.is_loopback()
-                && !ip.is_private()
-                && !ip.is_link_local()
-                && !ip.is_unspecified() =>
-        {
-            Ok(parsed)
-        }
-        Some(url::Host::Ipv6(ip))
-            if !ip.is_loopback()
-                && !ip.is_unicast_link_local()
-                && !ip.is_unique_local()
-                && !ip.is_unspecified() =>
-        {
-            Ok(parsed)
-        }
+        Some(url::Host::Ipv4(ip)) if is_public_ipv4(ip) => Ok(parsed),
+        Some(url::Host::Ipv6(ip)) if is_public_ipv6(ip) => Ok(parsed),
         _ => Err(CoreError::InvalidState(format!(
             "filter list URL host is missing or non-public: {safe_url}"
         ))),
@@ -863,5 +900,44 @@ mod tests {
         assert_eq!(read_active_generation(corrupt_dir.path()), None);
         assert_eq!(read_cached_shards(corrupt_dir.path())?, None);
         Ok(())
+    }
+
+    #[test]
+    fn validate_https_filter_url_blocks_extended_ssrf_targets() {
+        let blocked = [
+            "https://localhost./rules.txt",
+            "https://sub.localhost./rules.txt",
+            "https://[::ffff:127.0.0.1]/rules.txt",
+            "https://[::ffff:10.0.0.1]/rules.txt",
+            "https://100.64.0.1/rules.txt",
+            "https://198.18.0.1/rules.txt",
+            "https://192.0.2.1/rules.txt",
+            "https://198.51.100.1/rules.txt",
+            "https://203.0.113.1/rules.txt",
+            "https://224.0.0.1/rules.txt",
+            "https://240.0.0.1/rules.txt",
+            "https://255.255.255.255/rules.txt",
+            "https://[2001:db8::1]/rules.txt",
+            "https://[ff02::1]/rules.txt",
+            "https://[100::1]/rules.txt",
+        ];
+        for url in blocked {
+            assert!(
+                validate_https_filter_url(url).is_err(),
+                "expected SSRF target to be rejected: {url}"
+            );
+        }
+
+        let allowed = [
+            "https://easylist.to/easylist/easylist.txt",
+            "https://1.1.1.1/rules.txt",
+            "https://[2606:4700:4700::1111]/rules.txt",
+        ];
+        for url in allowed {
+            assert!(
+                validate_https_filter_url(url).is_ok(),
+                "expected public HTTPS target to be allowed: {url}"
+            );
+        }
     }
 }

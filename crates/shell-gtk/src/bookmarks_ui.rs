@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use browser_core::{CoreError, Storage};
+use browser_core::{CoreError, Storage, redact_error_for_log};
 use gtk4::prelude::*;
 
 type ActiveTabFn = Rc<dyn Fn() -> Option<(String, String)>>;
@@ -9,6 +9,30 @@ type ActiveTabFn = Rc<dyn Fn() -> Option<(String, String)>>;
 const ICON_STARRED: &str = "starred-symbolic";
 const ICON_NON_STARRED: &str = "non-starred-symbolic";
 const CSS_STAR_ACTIVE: &str = "cavatina-star-active";
+
+fn should_auto_bookmark_on_show(is_private: bool) -> bool {
+    !is_private
+}
+
+/// Strips control characters and Unicode BiDi/BOM format characters from bookmark titles.
+pub fn sanitize_bookmark_title(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
 
 /// Returns `true` iff `uri` is an `http` or `https` URL with a non-empty host.
 pub fn is_bookmarkable_url(uri: &str) -> bool {
@@ -29,13 +53,15 @@ pub fn upsert_bookmark(
     is_speed_dial: bool,
 ) -> browser_core::Result<i64> {
     if !is_bookmarkable_url(url) {
-        return Err(CoreError::InvalidState(format!(
-            "URL is not bookmarkable: {url}"
-        )));
+        return Err(CoreError::InvalidState("URL is not bookmarkable".into()));
     }
 
-    let trimmed = title.trim();
-    let effective_title = if trimmed.is_empty() { url } else { trimmed };
+    let cleaned = sanitize_bookmark_title(title);
+    let effective_title = if cleaned.is_empty() {
+        url
+    } else {
+        cleaned.as_str()
+    };
 
     if let Some(existing) = storage.find_bookmark_by_url(url)? {
         storage.update_bookmark(existing.id, effective_title, is_speed_dial)?;
@@ -71,6 +97,7 @@ struct BookmarkButtonInner {
     title_entry: gtk4::Entry,
     speed_dial_check: gtk4::CheckButton,
     storage: Rc<Storage>,
+    is_private: bool,
     get_active_tab: ActiveTabFn,
     active_url: RefCell<Option<String>>,
     syncing: Rc<Cell<bool>>,
@@ -84,7 +111,7 @@ pub struct BookmarkButton {
 
 impl BookmarkButton {
     /// Creates a new header bar bookmark star [`gtk4::MenuButton`] with an attached compact editor popover.
-    pub fn new(storage: Rc<Storage>, get_active_tab: ActiveTabFn) -> Self {
+    pub fn new(storage: Rc<Storage>, is_private: bool, get_active_tab: ActiveTabFn) -> Self {
         let button = gtk4::MenuButton::new();
         button.set_icon_name(ICON_NON_STARRED);
         button.add_css_class("flat");
@@ -143,6 +170,7 @@ impl BookmarkButton {
             title_entry: title_entry.clone(),
             speed_dial_check: speed_dial_check.clone(),
             storage,
+            is_private,
             get_active_tab,
             active_url: RefCell::new(None),
             syncing: Rc::new(Cell::new(false)),
@@ -178,24 +206,33 @@ impl BookmarkButton {
                         .set_active(saved.is_speed_dial);
                 }
                 Ok(None) => {
-                    if let Err(err) =
-                        upsert_bookmark(&controller.inner.storage, &url, &page_title, false)
+                    if should_auto_bookmark_on_show(controller.inner.is_private)
+                        && let Err(err) =
+                            upsert_bookmark(&controller.inner.storage, &url, &page_title, false)
                     {
-                        tracing::warn!(%err, "failed to auto-bookmark active page");
+                        let safe_err =
+                            redact_error_for_log(&err.to_string(), controller.inner.is_private);
+                        tracing::warn!(err = %safe_err, "failed to auto-bookmark active page");
                     }
-                    let effective_title = if page_title.trim().is_empty() {
+                    let cleaned = sanitize_bookmark_title(&page_title);
+                    let effective_title = if cleaned.is_empty() {
                         url.as_str()
                     } else {
-                        page_title.trim()
+                        cleaned.as_str()
                     };
                     controller.inner.heading.set_text("Bookmark");
                     controller.inner.title_entry.set_text(effective_title);
                     controller.inner.speed_dial_check.set_active(false);
                 }
                 Err(err) => {
-                    tracing::warn!(%err, "failed to query bookmark state");
+                    let safe_err =
+                        redact_error_for_log(&err.to_string(), controller.inner.is_private);
+                    tracing::warn!(err = %safe_err, "failed to query bookmark state");
                     controller.inner.heading.set_text("Bookmark");
-                    controller.inner.title_entry.set_text(&page_title);
+                    controller
+                        .inner
+                        .title_entry
+                        .set_text(&sanitize_bookmark_title(&page_title));
                     controller.inner.speed_dial_check.set_active(false);
                 }
             }
@@ -235,7 +272,9 @@ impl BookmarkButton {
                     effective_title,
                     check.is_active(),
                 ) {
-                    tracing::warn!(%err, "failed to update speed dial pin state");
+                    let safe_err =
+                        redact_error_for_log(&err.to_string(), controller.inner.is_private);
+                    tracing::warn!(err = %safe_err, "failed to update speed dial pin state");
                 }
             }
         });
@@ -305,7 +344,8 @@ impl BookmarkButton {
                     .update_property(&[gtk4::accessible::Property::Label("Bookmark this page")]);
             }
             Err(err) => {
-                tracing::warn!(%err, "failed to check bookmark status for URL");
+                let safe_err = redact_error_for_log(&err.to_string(), self.inner.is_private);
+                tracing::warn!(err = %safe_err, "failed to check bookmark status for URL");
                 self.inner.button.set_icon_name(ICON_NON_STARRED);
                 self.inner.button.remove_css_class(CSS_STAR_ACTIVE);
                 self.inner
@@ -346,7 +386,8 @@ impl BookmarkButton {
             let title = self.inner.title_entry.text();
             let is_speed_dial = self.inner.speed_dial_check.is_active();
             if let Err(err) = upsert_bookmark(&self.inner.storage, &url, &title, is_speed_dial) {
-                tracing::warn!(%err, "failed to save bookmark");
+                let safe_err = redact_error_for_log(&err.to_string(), self.inner.is_private);
+                tracing::warn!(err = %safe_err, "failed to save bookmark");
             }
             self.sync_for_url(&url);
         }
@@ -356,7 +397,8 @@ impl BookmarkButton {
     fn remove_and_close(&self) {
         if let Some(url) = self.current_target_url() {
             if let Err(err) = self.inner.storage.delete_bookmark_by_url(&url) {
-                tracing::warn!(%err, "failed to remove bookmark");
+                let safe_err = redact_error_for_log(&err.to_string(), self.inner.is_private);
+                tracing::warn!(err = %safe_err, "failed to remove bookmark");
             }
             self.sync_for_url(&url);
         }
@@ -413,6 +455,30 @@ mod tests {
         assert!(upsert_bookmark(&storage, "", "Empty", false).is_err());
         assert_eq!(storage.list_bookmarks()?.len(), 2);
 
+        Ok(())
+    }
+
+    #[test]
+    fn private_bookmark_popover_does_not_auto_bookmark_and_sanitizes_title() {
+        assert!(should_auto_bookmark_on_show(false));
+        assert!(!should_auto_bookmark_on_show(true));
+        assert_eq!(
+            sanitize_bookmark_title("  Hello\u{202E}World\u{0007}\n "),
+            "HelloWorld"
+        );
+    }
+
+    #[test]
+    fn upsert_bookmark_error_does_not_leak_url() -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Storage::open_in_memory()?;
+        let secret = "file:///home/victim/secret.html?token=abc";
+        let err = upsert_bookmark(&storage, secret, "Title", false)
+            .err()
+            .ok_or("expected error for non-bookmarkable URL")?
+            .to_string();
+        assert!(!err.contains("victim"));
+        assert!(!err.contains("token"));
+        assert!(!err.contains("secret.html"));
         Ok(())
     }
 }

@@ -150,8 +150,9 @@ impl Tunnel {
         );
 
         trace!(?request);
-        let (stream, response) = connect_async(request).await.map_err(|e| {
-            error!("websocket error: {uri}: {e:?}");
+        let (stream, response) = connect_async(request).await.map_err(|_e| {
+            let host = uri.host().unwrap_or("<unknown>");
+            error!("websocket connection error for tunnel host: {host}");
             WebauthnCError::Internal
         })?;
 

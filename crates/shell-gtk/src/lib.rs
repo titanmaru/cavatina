@@ -17,7 +17,7 @@ mod window;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use browser_core::{Config, Storage};
+use browser_core::{Config, Storage, redact_error_for_log};
 use gtk4::prelude::*;
 use libadwaita as adw;
 use tracing_subscriber::EnvFilter;
@@ -59,10 +59,10 @@ pub fn run() -> gtk4::glib::ExitCode {
     );
 
     {
-        let config_for_startup = Rc::clone(&config);
         let session_coord_for_startup = Rc::clone(&session_coord);
+        let config_for_startup = Rc::clone(&config);
         app.connect_startup(move |_| {
-            session_coord_for_startup.initialize_on_startup();
+            let _ = &session_coord_for_startup;
             prefs_ui::apply_color_scheme(&config_for_startup.borrow().color_scheme);
 
             let provider = gtk4::CssProvider::new();
@@ -184,6 +184,7 @@ fn dispatch_launch_request(
             win.present();
         }
         LaunchRequest::NormalOpenUrls(urls) => {
+            session_coord.ensure_initialized_on_startup();
             if !session_coord.has_live_normal_window() {
                 let _ = window::launch_startup_windows(
                     app,
@@ -198,6 +199,7 @@ fn dispatch_launch_request(
             let _ = session_coord.focus_active_normal_window();
         }
         LaunchRequest::NormalActivate => {
+            session_coord.ensure_initialized_on_startup();
             if session_coord.focus_active_normal_window() {
                 return;
             }
@@ -248,31 +250,36 @@ fn load_config() -> Config {
         Ok(path) => match Config::load_or_default(&path) {
             Ok(config) => config,
             Err(err) => {
-                tracing::warn!(%err, path = %path.display(), "failed to load config; using defaults");
+                let safe_err = redact_error_for_log(&err.to_string(), false);
+                tracing::warn!(err = %safe_err, "failed to load config; using defaults");
                 Config::default()
             }
         },
         Err(err) => {
-            tracing::warn!(%err, "failed to resolve default config path; using defaults");
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(err = %safe_err, "failed to resolve default config path; using defaults");
             Config::default()
         }
     }
 }
 
 fn open_storage() -> Option<Storage> {
-    let disk_storage = Config::default_data_dir().and_then(|dir| {
-        std::fs::create_dir_all(&dir)?;
-        Storage::open(&dir.join("browser.db"))
-    });
+    let disk_storage =
+        Config::default_data_dir().and_then(|dir| Storage::open(&dir.join("browser.db")));
 
     let storage = match disk_storage {
         Ok(storage) => storage,
         Err(err) => {
-            tracing::warn!(%err, "failed to open persistent storage; falling back to in-memory database");
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(
+                err = %safe_err,
+                "failed to open persistent storage; falling back to in-memory database"
+            );
             match Storage::open_in_memory() {
                 Ok(mem) => mem,
                 Err(mem_err) => {
-                    tracing::error!(%mem_err, "failed to open in-memory storage");
+                    let safe_err = redact_error_for_log(&mem_err.to_string(), false);
+                    tracing::error!(err = %safe_err, "failed to open in-memory storage");
                     return None;
                 }
             }
@@ -280,7 +287,8 @@ fn open_storage() -> Option<Storage> {
     };
 
     if let Err(err) = storage.seed_default_speed_dial_if_empty() {
-        tracing::warn!(%err, "failed to seed default speed dial entries");
+        let safe_err = redact_error_for_log(&err.to_string(), false);
+        tracing::warn!(err = %safe_err, "failed to seed default speed dial entries");
     }
 
     Some(storage)

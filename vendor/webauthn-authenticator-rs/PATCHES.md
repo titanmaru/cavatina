@@ -1,7 +1,7 @@
 # Local Modifications to `webauthn-authenticator-rs` 0.6.3
 
 This vendored copy of `webauthn-authenticator-rs` v0.6.3 (licensed under MPL-2.0,
-upstream: <https://github.com/kanidm/webauthn-rs>) includes two minimal patches:
+upstream: <https://github.com/kanidm/webauthn-rs>) includes three minimal patches:
 
 ## 1. Discoverable passkey `userHandle` (CTAP2 response key `0x04`)
 
@@ -28,6 +28,14 @@ in-flight `Tunnel::transmit_raw` WebSocket read or close the tunnel promptly.
   `Tunnel` in a custom `Token` adapter (used by `passkey-bridge`'s `CancellableToken` to
   propagate ceremony cancellation and end-to-end deadlines into `init()`/`transmit_raw()`
   and close the inner tunnel with a bounded timeout).
+
+## 3. Prompt BLE scan stop and tunnel error redaction
+
+- `src/cable/btle.rs`: Changed `Scanner::scan`'s background loop to `tokio::select!` on
+  `tx.closed()` alongside `events.next()`, so dropping the receiver stops BlueZ scanning
+  even when no new advertisement arrives.
+- `src/cable/tunnel.rs`: Redacted the tunnel WebSocket connection error log to emit only
+  the tunnel host rather than the raw URI or debug error payload.
 
 ## Packaging cleanup
 

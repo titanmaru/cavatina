@@ -221,6 +221,9 @@ fn ensure_private_parent_dir(path: &Path) -> std::io::Result<()> {
         for dir in created_dirs {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        if parent != Path::new("/") && parent != Path::new(".") {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
 
     #[cfg(not(unix))]
@@ -443,6 +446,26 @@ hibernation_timeout_secs = 420
             "failed atomic save leaked temporary file(s): {leftover_tmps:?}"
         );
         assert!(target_dir.is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_tightens_existing_permissive_parent_dir() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("cavatina-config");
+        std::fs::create_dir_all(&parent)?;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
+
+        let path = parent.join("config.toml");
+        Config::default().save(&path)?;
+
+        let dir_mode = std::fs::metadata(&parent)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
         Ok(())
     }
 }
