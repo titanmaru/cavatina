@@ -14,7 +14,7 @@ Defined in the root `Cargo.toml` and applied everywhere (including unit tests):
 
 | Data / Surface | Normal Window | Private Window (`Ctrl+Shift+N`) |
 | --- | --- | --- |
-| Cookies, cache, site storage, ITP | Persistent default `WebKitNetworkSession` | Ephemeral `WebKitNetworkSession::new_ephemeral()` with ITP enabled |
+| Cookies, cache, site storage, ITP | Persistent default `WebKitNetworkSession` (`<data_dir>/cookies/cookies.sqlite` in `0700` dir) | Ephemeral `WebKitNetworkSession::new_ephemeral()` with ITP enabled (never creates Normal `cookies/` dir) |
 | Downloads | Process-wide `NormalDownloadRouter` (single destination decision) | Isolated per-window ephemeral session; cancelled on close |
 | Browsing history writes | Recorded (`http`/`https`) | Never written |
 | Omnibox autocomplete / Side Panel / `Ctrl+K` history | Enabled | Disabled / omitted |

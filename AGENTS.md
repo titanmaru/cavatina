@@ -21,7 +21,7 @@ Cavatina is a fast, minimal, Opera/Netscape-restomod web browser written in Rust
   - `window/`: Decomposed browser window modules:
     - `window/mod.rs`: Core types (`WindowMode`, `WindowUrlOpener`, `WindowWeak`, `UiRefs`, `TabEntry`, `BrowserState`), window assembly, shared helpers, and `pub use` re-exports.
     - `window/session.rs`: `SessionCoordinator` (multi-window tracking, live session snapshots, crash recovery, atomic clear-history hooks, external URL routing).
-    - `window/webview.rs`: WebKit runtime/settings, `cavatina://` scheme (`speeddial.html`), zoom, navigation & download policy, WebView signals.
+    - `window/webview.rs`: WebKit runtime/settings, persistent Normal SQLite cookie storage (`<data_dir>/cookies/cookies.sqlite` in `0700` dir), `cavatina://` scheme (`speeddial.html`), zoom, navigation & download policy, WebView signals.
     - `window/tabs.rs`: Tab context menu, `AdwTabView` wiring, hibernation/wake, tab switching & navigation.
     - `window/actions.rs`: Shield popover, nav controls, app menu, shortcuts, quick switcher, preferences/window spawning, URL copy, print.
     - `window/lifecycle.rs`: Hibernation sweep timer, window close/destroy teardown, `run_gtk_window_lifecycle_check`.
