@@ -14,7 +14,7 @@ authors = ["Rati Iamsopha <titanmaru>"]
 repository = "https://github.com/titanmaru/cavatina"
 
 [workspace.dependencies]
-adblock = { version = "0.13.7", features = ["content-blocking"] }
+adblock = { version = "0.14.0", features = ["content-blocking"] }
 async-channel = "2.5"
 async-trait = "0.1"
 base64 = "0.23"
