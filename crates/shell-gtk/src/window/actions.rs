@@ -68,6 +68,15 @@ pub(super) fn wire_shield_popover(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
             global_switch.connect_state_set(move |_, active| {
                 if let Some((state, ui)) = weak.upgrade() {
                     ui.adblock.set_enabled(active);
+                    if !ui.is_private {
+                        ui.config.borrow_mut().adblock_enabled = active;
+                        if let Ok(path) = Config::default_config_path()
+                            && let Err(err) = ui.config.borrow().save(&path)
+                        {
+                            let safe_err = redact_error_for_log(&err.to_string(), false);
+                            tracing::warn!(err = %safe_err, "failed to persist adblock_enabled");
+                        }
+                    }
                     let uri = active_tab_uri(&state, &ui);
                     sync_shield_button_for_uri(&ui, uri.as_deref());
                     if let Some(view) = active_webview(&state, &ui) {
@@ -584,6 +593,7 @@ pub(super) fn copy_active_url(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     let Some(uri) = active_tab_uri(state, ui) else {
         let toast = adw::Toast::builder()
             .title("No web URL to copy")
+            .use_markup(false)
             .timeout(2)
             .build();
         ui.toast_overlay.add_toast(toast);
@@ -592,6 +602,7 @@ pub(super) fn copy_active_url(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
     let Some(clean) = copyable_page_url(&uri) else {
         let toast = adw::Toast::builder()
             .title("No web URL to copy")
+            .use_markup(false)
             .timeout(2)
             .build();
         ui.toast_overlay.add_toast(toast);
@@ -601,7 +612,11 @@ pub(super) fn copy_active_url(state: &Rc<RefCell<BrowserState>>, ui: &UiRefs) {
         return;
     };
     win.clipboard().set_text(clean);
-    let toast = adw::Toast::builder().title("URL copied").timeout(2).build();
+    let toast = adw::Toast::builder()
+        .title("URL copied")
+        .use_markup(false)
+        .timeout(2)
+        .build();
     ui.toast_overlay.add_toast(toast);
 }
 pub(super) fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiRefs>) {
@@ -665,6 +680,15 @@ pub(super) fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
                 }
                 QuickAction::ToggleAdblock => {
                     let enabled = ui_for_action.adblock.toggle();
+                    if !ui_for_action.is_private {
+                        ui_for_action.config.borrow_mut().adblock_enabled = enabled;
+                        if let Ok(path) = Config::default_config_path()
+                            && let Err(err) = ui_for_action.config.borrow().save(&path)
+                        {
+                            let safe_err = redact_error_for_log(&err.to_string(), false);
+                            tracing::warn!(err = %safe_err, "failed to persist adblock_enabled");
+                        }
+                    }
                     let uri = active_tab_uri(&state_for_action, &ui_for_action);
                     sync_shield_button_for_uri(&ui_for_action, uri.as_deref());
                     let msg = if enabled {
@@ -672,13 +696,18 @@ pub(super) fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
                     } else {
                         "Ad & Tracker Blocker disabled"
                     };
-                    let toast = adw::Toast::builder().title(msg).timeout(2).build();
+                    let toast = adw::Toast::builder()
+                        .title(msg)
+                        .use_markup(false)
+                        .timeout(2)
+                        .build();
                     ui_for_action.toast_overlay.add_toast(toast);
                 }
                 QuickAction::RefreshFilters => {
                     ui_for_action.adblock.refresh_remote_lists();
                     let toast = adw::Toast::builder()
                         .title("Refreshing adblock filter lists…")
+                        .use_markup(false)
                         .timeout(2)
                         .build();
                     ui_for_action.toast_overlay.add_toast(toast);
@@ -687,6 +716,7 @@ pub(super) fn open_quick_switcher(state: &Rc<RefCell<BrowserState>>, ui: &Rc<UiR
                     let count = hibernate_tabs(&state_for_action, &ui_for_action, 0);
                     let toast = adw::Toast::builder()
                         .title(format_hibernation_toast(count))
+                        .use_markup(false)
                         .timeout(2)
                         .build();
                     ui_for_action.toast_overlay.add_toast(toast);

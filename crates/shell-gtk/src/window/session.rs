@@ -26,6 +26,7 @@ pub struct SessionCoordinator {
     adblock: RefCell<Option<AdblockManager>>,
     normal_downloads: NormalDownloadRouter,
     startup_state: RefCell<Option<StartupSessionState>>,
+    startup_initialized: Cell<bool>,
     normal_windows: RefCell<Vec<NormalWindowRecord>>,
     next_window_id: Cell<u64>,
     recovery_dismiss_hooks: RefCell<Vec<(u64, RecoveryDismissHook)>>,
@@ -43,6 +44,7 @@ impl SessionCoordinator {
             adblock: RefCell::new(None),
             normal_downloads: NormalDownloadRouter::new(),
             startup_state: RefCell::new(None),
+            startup_initialized: Cell::new(false),
             normal_windows: RefCell::new(Vec::new()),
             next_window_id: Cell::new(1),
             recovery_dismiss_hooks: RefCell::new(Vec::new()),
@@ -57,15 +59,30 @@ impl SessionCoordinator {
         &self.normal_downloads
     }
 
-    /// Runs once on primary `GApplication::startup`: promotes the prior live session
+    /// Runs once on the first Normal launch: promotes the prior live session
     /// into `last_session`, records crash status, and marks this run as active.
+    pub fn ensure_initialized_on_startup(&self) {
+        if self.startup_initialized.get() {
+            return;
+        }
+        self.initialize_on_startup();
+    }
+
+    /// Runs once on primary `GApplication::startup` (or lazily for Normal launches):
+    /// promotes the prior live session into `last_session`, records crash status,
+    /// and marks this run as active.
     pub fn initialize_on_startup(&self) {
+        if self.startup_initialized.replace(true) {
+            return;
+        }
         match self.storage.begin_session_startup(now_unix_secs_i64()) {
             Ok(state) => {
                 *self.startup_state.borrow_mut() = Some(state);
             }
             Err(err) => {
-                tracing::warn!(%err, "failed to initialize session startup state");
+                self.startup_initialized.set(false);
+                let safe_err = redact_error_for_log(&err.to_string(), false);
+                tracing::warn!(err = %safe_err, "failed to initialize session startup state");
             }
         }
     }
@@ -296,11 +313,13 @@ impl SessionCoordinator {
         match serialize_multi_window_session(&refs, active_idx) {
             Ok(payload) => {
                 if let Err(err) = self.storage.save_session(&payload, now_unix_secs_i64()) {
-                    tracing::warn!(%err, "failed to persist multi-window session snapshot");
+                    let safe_err = redact_error_for_log(&err.to_string(), false);
+                    tracing::warn!(err = %safe_err, "failed to persist multi-window session snapshot");
                 }
             }
             Err(err) => {
-                tracing::warn!(%err, "failed to serialize multi-window session snapshot");
+                let safe_err = redact_error_for_log(&err.to_string(), false);
+                tracing::warn!(err = %safe_err, "failed to serialize multi-window session snapshot");
             }
         }
     }
@@ -345,9 +364,15 @@ impl SessionCoordinator {
     }
 
     /// Marks the current run as cleanly exited so the next launch will not show crash recovery.
+    ///
+    /// No-op when only Private windows were launched in this process.
     pub fn mark_clean_shutdown(&self) {
+        if !self.startup_initialized.get() {
+            return;
+        }
         if let Err(err) = self.storage.set_clean_exit(true) {
-            tracing::warn!(%err, "failed to record clean shutdown state");
+            let safe_err = redact_error_for_log(&err.to_string(), false);
+            tracing::warn!(err = %safe_err, "failed to record clean shutdown state");
         }
     }
 
@@ -450,6 +475,7 @@ pub(super) fn replace_recovery_tab_with_fresh_page(
 
     let webview = wake_tab_if_needed(tab_id, entry, target, state, ui);
     if ui.tab_view.selected_page().as_ref() == Some(&entry.tab_page) {
+        ui.permission_bar.set_active_tab(Some(tab_id));
         sync_omnibox_for_uri(ui, target);
         ui.bookmark_btn.sync_for_url(target);
         sync_shield_button_for_uri(ui, Some(target));
@@ -951,6 +977,36 @@ mod tests {
         // Second clear does not re-fire drained hooks.
         let _ = coord.clear_browsing_history()?;
         assert_eq!(replaced_count.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn private_only_launch_does_not_mutate_clean_exit_or_last_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Rc::new(Storage::open_in_memory()?);
+        let prior = r#"{"version":2,"windows":[{"tabs":[{"url":"https://docs.rs","title":"Docs.rs","pinned":false}],"active_index":0}],"active_window_index":0}"#;
+        storage.save_session(prior, 100)?;
+        storage.set_clean_exit(false)?;
+
+        let coord = SessionCoordinator::new(Rc::clone(&storage));
+        // Simulating a pure --private launch: never calls ensure_initialized_on_startup().
+        coord.mark_clean_shutdown();
+
+        assert!(!storage.was_clean_exit()?);
+        assert_eq!(storage.load_session()?.as_deref(), Some(prior));
+        assert!(storage.load_last_session()?.is_none());
+
+        // Subsequent Normal launch initializes once and promotes the crashed session.
+        coord.ensure_initialized_on_startup();
+        coord.ensure_initialized_on_startup();
+        let startup = coord
+            .take_startup_state()
+            .ok_or("expected startup state after normal init")?;
+        assert!(startup.crashed);
+        assert_eq!(startup.last_session_json.as_deref(), Some(prior));
+
+        coord.mark_clean_shutdown();
+        assert!(storage.was_clean_exit()?);
         Ok(())
     }
 }

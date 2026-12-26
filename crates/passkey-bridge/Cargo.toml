@@ -27,7 +27,7 @@ webauthn-rs-proto.workspace = true
 
 [dev-dependencies]
 futures = "0.3"
-tokio = { version = "1.47", features = ["net", "io-util"] }
+tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]
 workspace = true

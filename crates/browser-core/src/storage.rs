@@ -594,6 +594,9 @@ fn ensure_private_parent_dir(path: &Path) -> std::io::Result<()> {
         for dir in created_dirs {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        if parent != Path::new("/") && parent != Path::new(".") {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
 
     #[cfg(not(unix))]
@@ -977,6 +980,24 @@ mod tests {
             storage.list_adblock_allowlist()?,
             vec!["docs.rs".to_owned()]
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_parent_dir_tightens_existing_permissive_dir() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("cavatina");
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755))?;
+
+        let db_path = data_dir.join("browser.db");
+        ensure_private_parent_dir(&db_path)?;
+
+        let mode = std::fs::metadata(&data_dir)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
         Ok(())
     }
 }

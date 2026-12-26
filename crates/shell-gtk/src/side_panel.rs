@@ -312,7 +312,8 @@ impl SidePanel {
                 *self.inner.bookmarks.borrow_mut() = safe;
             }
             Err(err) => {
-                tracing::warn!(%err, "failed to load bookmarks for side panel");
+                let safe_err = redact_error_for_log(&err.to_string(), self.inner.is_private);
+                tracing::warn!(err = %safe_err, "failed to load bookmarks for side panel");
                 self.inner.bookmarks.borrow_mut().clear();
             }
         }
@@ -329,7 +330,8 @@ impl SidePanel {
                     *self.inner.history.borrow_mut() = safe;
                 }
                 Err(err) => {
-                    tracing::warn!(%err, "failed to load history for side panel");
+                    let safe_err = redact_error_for_log(&err.to_string(), false);
+                    tracing::warn!(err = %safe_err, "failed to load history for side panel");
                     self.inner.history.borrow_mut().clear();
                 }
             }
@@ -447,7 +449,8 @@ impl SidePanel {
                 return;
             };
             if let Err(err) = inner.storage.delete_bookmark(bookmark_id) {
-                tracing::warn!(%err, bookmark_id, "failed to remove bookmark from side panel");
+                let safe_err = redact_error_for_log(&err.to_string(), inner.is_private);
+                tracing::warn!(err = %safe_err, bookmark_id, "failed to remove bookmark from side panel");
             }
             Self { inner }.refresh();
         });
@@ -484,7 +487,8 @@ impl SidePanel {
                 return;
             };
             if let Err(err) = inner.storage.delete_history_entry(entry_id) {
-                tracing::warn!(%err, entry_id, "failed to remove history entry from side panel");
+                let safe_err = redact_error_for_log(&err.to_string(), inner.is_private);
+                tracing::warn!(err = %safe_err, entry_id, "failed to remove history entry from side panel");
             }
             Self { inner }.refresh();
         });

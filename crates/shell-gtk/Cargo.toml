@@ -33,7 +33,7 @@ webkit6.workspace = true
 
 [package.metadata.deb]
 name = "cavatina"
-maintainer = "Rati Iamsopha <titanmaru>"
+maintainer = "Rati Iamsopha <titanmaru@users.noreply.github.com>"
 copyright = "2026, Rati Iamsopha"
 license-file = ["../../LICENSE", "0"]
 extended-description = "Fast, minimal Rust desktop web browser built on GTK4, libadwaita, and WebKitGTK 6.0 with native pure-Rust iPhone Face ID passkey support and built-in adblocking."

@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ const MAX_FILENAME_BYTES: usize = 180;
 const FALLBACK_FILENAME: &str = "download";
 const MAX_UNIQUE_ATTEMPTS: u32 = 10_000;
 const MAX_ACTIVE_DOWNLOADS: usize = 6;
+const MAX_FINISHED_DOWNLOADS: usize = 50;
 const STATS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 fn is_unsafe_display_char(ch: char) -> bool {
@@ -22,8 +24,11 @@ fn is_unsafe_display_char(ch: char) -> bool {
             ch,
             '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
+                | '\u{200B}'
                 | '\u{200E}'
                 | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
                 | '\u{061C}'
                 | '\u{FEFF}'
         )
@@ -83,7 +88,7 @@ impl NormalDownloadRouter {
         Self::default()
     }
 
-    fn ensure_attached_to_default_session(&self, download_dir: PathBuf) {
+    fn ensure_attached_to_default_session(&self) {
         let should_attach = {
             let mut st = self.inner.borrow_mut();
             if st.attached_session {
@@ -142,7 +147,7 @@ impl NormalDownloadRouter {
             };
 
             if let Some(ui) = target_ui {
-                attach_download(&ui, download, &download_dir);
+                attach_download(&ui, download);
             } else {
                 download.cancel();
             }
@@ -155,9 +160,8 @@ impl NormalDownloadRouter {
         window: &adw::ApplicationWindow,
         ui: DownloadsUiWeak,
         owns_webview: WebViewMatcher,
-        download_dir: PathBuf,
     ) {
-        self.ensure_attached_to_default_session(download_dir);
+        self.ensure_attached_to_default_session();
         let mut st = self.inner.borrow_mut();
         st.windows
             .retain(|entry| entry.window_id != window_id && entry.window.upgrade().is_some());
@@ -219,6 +223,7 @@ struct DownloadsUi {
     empty_label: gtk4::Label,
     clear_btn: gtk4::Button,
     entries: Rc<RefCell<Vec<DownloadEntry>>>,
+    reserved_paths: Rc<RefCell<HashSet<PathBuf>>>,
     parent_weak: glib::WeakRef<adw::ApplicationWindow>,
 }
 
@@ -230,6 +235,7 @@ struct DownloadsUiWeak {
     empty_label: glib::WeakRef<gtk4::Label>,
     clear_btn: glib::WeakRef<gtk4::Button>,
     entries: Weak<RefCell<Vec<DownloadEntry>>>,
+    reserved_paths: Weak<RefCell<HashSet<PathBuf>>>,
     parent_weak: glib::WeakRef<adw::ApplicationWindow>,
 }
 
@@ -265,6 +271,7 @@ impl DownloadsUi {
             empty_label: self.empty_label.downgrade(),
             clear_btn: self.clear_btn.downgrade(),
             entries: Rc::downgrade(&self.entries),
+            reserved_paths: Rc::downgrade(&self.reserved_paths),
             parent_weak: self.parent_weak.clone(),
         }
     }
@@ -275,6 +282,30 @@ impl DownloadsUi {
             .iter()
             .filter(|entry| entry.status.get() == DownloadStatus::Active)
             .count()
+    }
+
+    fn prune_finished_entries(&self) {
+        let mut entries = self.entries.borrow_mut();
+        let mut finished_count = entries
+            .iter()
+            .filter(|e| e.status.get() != DownloadStatus::Active)
+            .count();
+        if finished_count <= MAX_FINISHED_DOWNLOADS {
+            return;
+        }
+        entries.retain(|entry| {
+            if finished_count > MAX_FINISHED_DOWNLOADS
+                && entry.status.get() != DownloadStatus::Active
+            {
+                if entry.row.parent().is_some() {
+                    self.list_box.remove(&entry.row);
+                }
+                finished_count -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn refresh_chrome(&self) {
@@ -319,6 +350,7 @@ impl DownloadsUiWeak {
             empty_label: self.empty_label.upgrade()?,
             clear_btn: self.clear_btn.upgrade()?,
             entries: self.entries.upgrade()?,
+            reserved_paths: self.reserved_paths.upgrade()?,
             parent_weak: self.parent_weak.clone(),
         })
     }
@@ -334,15 +366,8 @@ impl DownloadsManager {
         owns_webview: WebViewMatcher,
     ) -> Self {
         let (button, ui) = build_downloads_chrome(parent_window);
-        let download_dir = resolve_downloads_dir();
         let entries = Rc::clone(&ui.entries);
-        router.register_window(
-            window_id,
-            parent_window,
-            ui.downgrade(),
-            owns_webview,
-            download_dir,
-        );
+        router.register_window(window_id, parent_window, ui.downgrade(), owns_webview);
         Self {
             button,
             entries,
@@ -358,7 +383,6 @@ impl DownloadsManager {
         ephemeral_session: &webkit6::NetworkSession,
     ) -> Self {
         let (button, ui) = build_downloads_chrome(parent_window);
-        let download_dir = resolve_downloads_dir();
         let entries = Rc::clone(&ui.entries);
         let ui_weak = ui.downgrade();
         let handler_id = ephemeral_session.connect_download_started(move |_, download| {
@@ -366,7 +390,7 @@ impl DownloadsManager {
                 download.cancel();
                 return;
             };
-            attach_download(&ui, download, &download_dir);
+            attach_download(&ui, download);
         });
         Self {
             button,
@@ -475,6 +499,7 @@ fn build_downloads_chrome(
         empty_label,
         clear_btn: clear_btn.clone(),
         entries,
+        reserved_paths: Rc::new(RefCell::new(HashSet::new())),
         parent_weak: parent_window.downgrade(),
     };
 
@@ -525,7 +550,7 @@ pub fn sanitize_filename(suggested: &str) -> String {
 
     let mut trimmed = filtered.as_str();
     loop {
-        let next = trimmed.trim().trim_start_matches('.');
+        let next = trimmed.trim().trim_start_matches('.').trim_end_matches('.');
         if next.len() == trimmed.len() {
             break;
         }
@@ -538,12 +563,37 @@ pub fn sanitize_filename(suggested: &str) -> String {
 
     let mut result = trimmed.to_string();
     if result.len() > MAX_FILENAME_BYTES {
+        // Preserve the final extension (e.g. `.txt`) when truncating so a server
+        // cannot turn `payload_<long>.sh.txt` into an executable `.sh` file.
+        let preserved_ext = Path::new(&result)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty() && e.len() <= 16)
+            .map(ToOwned::to_owned);
+
+        if let Some(ext) = preserved_ext {
+            let suffix = format!(".{ext}");
+            let stem_budget = MAX_FILENAME_BYTES.saturating_sub(suffix.len());
+            if stem_budget > 0 {
+                let raw_stem = &result[..result.len().saturating_sub(suffix.len())];
+                let mut end = stem_budget.min(raw_stem.len());
+                while end > 0 && !raw_stem.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let stem = raw_stem[..end].trim_end().trim_end_matches('.');
+                if stem.is_empty() {
+                    return FALLBACK_FILENAME.to_string();
+                }
+                return format!("{stem}{suffix}");
+            }
+        }
+
         let mut end = MAX_FILENAME_BYTES;
         while !result.is_char_boundary(end) {
             end -= 1;
         }
         result.truncate(end);
-        let trimmed_end = result.trim_end();
+        let trimmed_end = result.trim_end().trim_end_matches('.');
         if trimmed_end.is_empty() {
             return FALLBACK_FILENAME.to_string();
         }
@@ -555,7 +605,19 @@ pub fn sanitize_filename(suggested: &str) -> String {
 
 /// Resolves a non-colliding destination path inside `dir` for `filename`,
 /// appending ` ({n})` before the extension when needed.
+#[cfg(test)]
 pub fn unique_destination_path(dir: &Path, filename: &str) -> PathBuf {
+    let empty = HashSet::new();
+    unique_destination_path_with_reserved(dir, filename, &empty)
+}
+
+/// Resolves a non-colliding destination path inside `dir` for `filename`, avoiding
+/// both existing filesystem entries and currently reserved in-flight destination paths.
+pub fn unique_destination_path_with_reserved(
+    dir: &Path,
+    filename: &str,
+    reserved: &HashSet<PathBuf>,
+) -> PathBuf {
     let safe_name = if filename.is_empty() {
         FALLBACK_FILENAME
     } else {
@@ -563,7 +625,7 @@ pub fn unique_destination_path(dir: &Path, filename: &str) -> PathBuf {
     };
 
     let direct = dir.join(safe_name);
-    if !path_occupied(&direct) {
+    if !path_occupied(&direct) && !reserved.contains(&direct) {
         return direct;
     }
 
@@ -581,7 +643,7 @@ pub fn unique_destination_path(dir: &Path, filename: &str) -> PathBuf {
             _ => format!("{stem} ({n})"),
         };
         let candidate = dir.join(candidate_name);
-        if !path_occupied(&candidate) {
+        if !path_occupied(&candidate) && !reserved.contains(&candidate) {
             return candidate;
         }
     }
@@ -606,11 +668,11 @@ fn resolve_downloads_dir() -> PathBuf {
 
     let private_fallback = browser_core::Config::default_data_dir()
         .map(|d| d.join("downloads"))
-        .unwrap_or_else(|_| PathBuf::from("."));
+        .unwrap_or_else(|_| std::env::temp_dir().join("cavatina-downloads"));
     if let Err(err) = std::fs::create_dir_all(&private_fallback) {
+        let safe_err = redact_error_for_log(&err.to_string(), false);
         tracing::warn!(
-            %err,
-            path = %private_fallback.display(),
+            err = %safe_err,
             "failed to create private fallback downloads directory"
         );
     } else {
@@ -724,9 +786,8 @@ impl SpeedTracker {
     }
 }
 
-fn attach_download(ui: &DownloadsUi, download: &webkit6::Download, download_dir: &Path) {
+fn attach_download(ui: &DownloadsUi, download: &webkit6::Download) {
     let ui_weak = ui.downgrade();
-    let dir = download_dir.to_path_buf();
     let row_created = Rc::new(Cell::new(false));
 
     download.connect_decide_destination(move |dl, suggested| {
@@ -746,8 +807,14 @@ fn attach_download(ui: &DownloadsUi, download: &webkit6::Download, download_dir:
             return true;
         }
 
+        let dir = resolve_downloads_dir();
         let safe_name = sanitize_filename(suggested);
-        let dest = unique_destination_path(&dir, &safe_name);
+        let dest = {
+            let mut reserved = ui.reserved_paths.borrow_mut();
+            let candidate = unique_destination_path_with_reserved(&dir, &safe_name, &reserved);
+            reserved.insert(candidate.clone());
+            candidate
+        };
         dl.set_allow_overwrite(false);
         dl.set_destination(&dest.to_string_lossy());
         add_download_row(&ui, dl, &safe_name, &dest);
@@ -886,6 +953,7 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
     let cancel_weak = cancel_btn.downgrade();
     let top_row_weak = top_row.downgrade();
     let ui_weak_fail = ui.downgrade();
+    let dest_for_fail = dest.to_path_buf();
     dl.connect_failed(move |_, err| {
         if err.matches(webkit6::DownloadError::CancelledByUser) {
             status_for_fail.set(DownloadStatus::Cancelled);
@@ -901,6 +969,8 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
         }
         remove_cancel_button(&top_row_weak, &cancel_weak);
         if let Some(ui) = ui_weak_fail.upgrade() {
+            ui.reserved_paths.borrow_mut().remove(&dest_for_fail);
+            ui.prune_finished_entries();
             ui.refresh_chrome();
         }
     });
@@ -912,6 +982,7 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
     let open_weak = open_btn.downgrade();
     let top_row_weak = top_row.downgrade();
     let ui_weak_done = ui.downgrade();
+    let dest_for_done = dest.to_path_buf();
     dl.connect_finished(move |dl| {
         remove_cancel_button(&top_row_weak, &cancel_weak);
         if status_for_done.get() == DownloadStatus::Active {
@@ -932,6 +1003,8 @@ fn add_download_row(ui: &DownloadsUi, dl: &webkit6::Download, filename: &str, de
             }
         }
         if let Some(ui) = ui_weak_done.upgrade() {
+            ui.reserved_paths.borrow_mut().remove(&dest_for_done);
+            ui.prune_finished_entries();
             ui.refresh_chrome();
         }
     });
@@ -952,6 +1025,40 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn sanitize_filename_preserves_extension_on_truncation_and_strips_trailing_dots() {
+        let overlong = format!("{}.sh.txt", "a".repeat(MAX_FILENAME_BYTES + 20));
+        let sanitized = sanitize_filename(&overlong);
+        assert!(sanitized.len() <= MAX_FILENAME_BYTES);
+        assert!(
+            sanitized.ends_with(".txt"),
+            "lost safe extension: {sanitized}"
+        );
+        assert!(
+            !sanitized.ends_with(".sh"),
+            "flipped extension to .sh: {sanitized}"
+        );
+
+        assert_eq!(sanitize_filename("report.pdf..."), "report.pdf");
+        assert_eq!(
+            sanitize_filename("foo\u{2028}bar\u{200B}.txt"),
+            "foobar.txt"
+        );
+    }
+
+    #[test]
+    fn unique_destination_path_respects_reserved_inflight_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = create_temp_test_dir()?;
+        let mut reserved = HashSet::new();
+        let first = unique_destination_path_with_reserved(&dir, "archive.tar.gz", &reserved);
+        reserved.insert(first.clone());
+        let second = unique_destination_path_with_reserved(&dir, "archive.tar.gz", &reserved);
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

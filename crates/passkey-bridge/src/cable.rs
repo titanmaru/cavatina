@@ -610,6 +610,9 @@ fn run_ceremony_worker<F>(
         CancelState::None => outcome,
     };
     send_terminal_once(&completed, &result_tx, final_outcome);
+    // Give background tasks (e.g. BLE scanner teardown after `tx.closed()`)
+    // a brief window to run `stop_scan()` before the Tokio runtime drops.
+    rt.block_on(tokio::time::sleep(Duration::from_millis(25)));
 }
 
 #[cfg(test)]

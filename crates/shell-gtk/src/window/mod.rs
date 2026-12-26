@@ -410,6 +410,7 @@ fn build_window_with_startup(
         let tab_view_weak = tab_view.downgrade();
         BookmarkButton::new(
             Rc::clone(&storage),
+            is_private,
             Rc::new(move || {
                 let tab_view = tab_view_weak.upgrade()?;
                 let state = state_weak.upgrade()?;
@@ -865,17 +866,36 @@ fn now_unix_secs_i64() -> i64 {
     i64::try_from(now_unix_secs()).unwrap_or(i64::MAX)
 }
 
+pub(super) fn strip_unsafe_display_chars(input: &str) -> String {
+    input
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect()
+}
+
 fn display_title_for_uri(uri: &str, raw_title: &str) -> String {
-    let trimmed = raw_title.trim();
+    let cleaned = strip_unsafe_display_chars(raw_title);
+    let trimmed = cleaned.trim();
     if !trimmed.is_empty() {
         return trimmed.to_owned();
     }
     if uri == SPEED_DIAL_URL || uri == format!("{SPEED_DIAL_URL}/") {
         return String::from("Speed Dial");
     }
-    let domain = extract_domain(uri);
+    let domain = strip_unsafe_display_chars(extract_domain(uri));
     if !domain.is_empty() {
-        return domain.to_owned();
+        return domain;
     }
     String::from("New Tab")
 }
@@ -883,6 +903,18 @@ fn display_title_for_uri(uri: &str, raw_title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_title_strips_bidi_and_control_chars() {
+        assert_eq!(
+            display_title_for_uri("https://example.com", "Safe\u{202E}Title\u{0007}"),
+            "SafeTitle"
+        );
+        assert_eq!(
+            display_title_for_uri("https://ex\u{202E}ample.com/path", ""),
+            "example.com"
+        );
+    }
 
     #[test]
     fn private_window_blocks_history_and_session_persistence() {

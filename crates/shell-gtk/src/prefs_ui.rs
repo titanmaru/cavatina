@@ -82,16 +82,18 @@ pub fn apply_color_scheme(value: &str) {
     adw::StyleManager::default().set_color_scheme(parse_color_scheme(value));
 }
 
-fn save_config(config: &Config) {
+fn save_config(config: &Config, is_private: bool) {
     let path = match Config::default_config_path() {
         Ok(path) => path,
         Err(err) => {
-            tracing::warn!(%err, "failed to resolve default config path");
+            let safe_err = redact_error_for_log(&err.to_string(), is_private);
+            tracing::warn!(err = %safe_err, "failed to resolve default config path");
             return;
         }
     };
     if let Err(err) = config.save(&path) {
-        tracing::warn!(%err, path = %path.display(), "failed to save config.toml");
+        let safe_err = redact_error_for_log(&err.to_string(), is_private);
+        tracing::warn!(err = %safe_err, "failed to save config.toml");
     }
 }
 
@@ -187,7 +189,7 @@ pub fn show_preferences_dialog(
             if let Some((_, preset_url)) = SEARCH_ENGINE_PRESETS.get(idx) {
                 let mut guard = cfg.borrow_mut();
                 guard.default_search_url = (*preset_url).to_string();
-                save_config(&guard);
+                save_config(&guard, is_private);
             }
         });
     }
@@ -204,7 +206,7 @@ pub fn show_preferences_dialog(
         restore_row.connect_active_notify(move |row| {
             let mut guard = cfg.borrow_mut();
             guard.restore_session = row.is_active();
-            save_config(&guard);
+            save_config(&guard, is_private);
         });
     }
     general_group.add(&restore_row);
@@ -223,7 +225,7 @@ pub fn show_preferences_dialog(
             let secs = hibernation_secs_for_index(row.selected());
             let mut guard = cfg.borrow_mut();
             guard.hibernation_timeout_secs = secs;
-            save_config(&guard);
+            save_config(&guard, is_private);
         });
     }
     general_group.add(&hibernation_row);
@@ -242,7 +244,7 @@ pub fn show_preferences_dialog(
             apply_color_scheme(scheme);
             let mut guard = cfg.borrow_mut();
             guard.color_scheme = scheme.to_string();
-            save_config(&guard);
+            save_config(&guard, is_private);
         });
     }
     general_group.add(&appearance_row);
@@ -353,13 +355,7 @@ pub fn show_preferences_dialog(
                         btn.set_sensitive(false);
                     }
 
-                    let types = webkit6::WebsiteDataTypes::COOKIES
-                        | webkit6::WebsiteDataTypes::LOCAL_STORAGE
-                        | webkit6::WebsiteDataTypes::SESSION_STORAGE
-                        | webkit6::WebsiteDataTypes::INDEXEDDB_DATABASES
-                        | webkit6::WebsiteDataTypes::DISK_CACHE
-                        | webkit6::WebsiteDataTypes::MEMORY_CACHE
-                        | webkit6::WebsiteDataTypes::OFFLINE_APPLICATION_CACHE;
+                    let types = webkit6::WebsiteDataTypes::ALL;
 
                     let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
                     mgr.clear(

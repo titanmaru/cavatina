@@ -464,6 +464,9 @@ pub(super) fn reload_or_recover_active_tab(state: &Rc<RefCell<BrowserState>>, ui
     }
     if entry.is_crashed.replace(false) {
         let wv = wake_tab_if_needed(tab_id, &entry, &url, state, ui);
+        if ui.tab_view.selected_page().as_ref() == Some(&entry.tab_page) {
+            ui.permission_bar.set_active_tab(Some(tab_id));
+        }
         wv.grab_focus();
         sync_nav_buttons(&wv, ui);
     }
@@ -532,6 +535,7 @@ pub(super) fn navigate_active_tab(
                 ui.session_coord.unregister_recovery_dismiss_hook(hook_id);
             }
             handles.is_crashed.set(false);
+            ui.permission_bar.deny_for_tab(tab_id);
             handles.tab_page.set_title(&title);
             sync_omnibox_for_uri(ui, target);
             ui.bookmark_btn.sync_for_url(target);
@@ -699,10 +703,13 @@ pub(super) fn attach_tab_page(
 
         if select_tab {
             ui.tab_view.set_selected_page(&tab_page);
+            ui.permission_bar.set_active_tab(Some(tab_id));
             sync_omnibox_for_uri(ui, url);
             ui.bookmark_btn.sync_for_url(url);
             sync_shield_button_for_uri(ui, Some(url));
             sync_nav_buttons(&webview, ui);
+        } else if ui.tab_view.selected_page().as_ref() == Some(&tab_page) {
+            ui.permission_bar.set_active_tab(Some(tab_id));
         }
     }
 

@@ -190,10 +190,15 @@ fn parse_create_request(
             .filter(|s| !s.is_empty());
 
         let resolved_id = match current_id {
-            Some(id) => id.to_string(),
+            Some(id) => {
+                let lower = id.to_ascii_lowercase();
+                rp.insert("id".into(), Value::String(lower.clone()));
+                lower
+            }
             None => {
-                rp.insert("id".into(), Value::String(effective_host.to_string()));
-                effective_host.to_string()
+                let lower = effective_host.to_ascii_lowercase();
+                rp.insert("id".into(), Value::String(lower.clone()));
+                lower
             }
         };
 
@@ -258,10 +263,15 @@ fn parse_get_request(
             .filter(|s| !s.is_empty());
 
         match current_id {
-            Some(id) => id.to_string(),
+            Some(id) => {
+                let lower = id.to_ascii_lowercase();
+                pk.insert("rpId".into(), Value::String(lower.clone()));
+                lower
+            }
             None => {
-                pk.insert("rpId".into(), Value::String(effective_host.to_string()));
-                effective_host.to_string()
+                let lower = effective_host.to_ascii_lowercase();
+                pk.insert("rpId".into(), Value::String(lower.clone()));
+                lower
             }
         }
     };
@@ -537,6 +547,45 @@ mod tests {
         let req = parse_js_request(&origin, github_get)?;
         assert_eq!(req.rp_id(), "github.com");
         assert!(!req.is_registration());
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_js_request_lowercases_rp_id_canonically() -> Result<(), Box<dyn std::error::Error>> {
+        let origin = validate_origin("https://login.GitHub.COM/session")?;
+
+        let get_payload = r#"{
+            "op": "get",
+            "publicKey": {
+                "challenge": "Y2hhbGxlbmdlLWdpdGh1Yg",
+                "rpId": "GitHub.COM"
+            }
+        }"#;
+        let get_req = parse_js_request(&origin, get_payload)?;
+        assert_eq!(get_req.rp_id(), "github.com");
+        if let PasskeyRequest::Get { options, .. } = get_req {
+            assert_eq!(options.public_key.rp_id, "github.com");
+        } else {
+            return Err("expected Get request".into());
+        }
+
+        let create_payload = r#"{
+            "op": "create",
+            "publicKey": {
+                "challenge": "Y2hhbGxlbmdlLTQ1Ng",
+                "rp": { "id": "GitHub.COM", "name": "GitHub" },
+                "user": { "id": "dXNlci0x", "name": "alice", "displayName": "Alice" },
+                "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }]
+            }
+        }"#;
+        let create_req = parse_js_request(&origin, create_payload)?;
+        assert_eq!(create_req.rp_id(), "github.com");
+        if let PasskeyRequest::Create { options, .. } = create_req {
+            assert_eq!(options.public_key.rp.id, "github.com");
+        } else {
+            return Err("expected Create request".into());
+        }
 
         Ok(())
     }

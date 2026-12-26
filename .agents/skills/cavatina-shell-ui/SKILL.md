@@ -26,7 +26,7 @@ Use this skill whenever editing `crates/shell-gtk/src/` (windows, tabs, menus, o
 
 ## 3. Multi-Window, Recovery & Private Mode Rules
 - **`SessionCoordinator` (`window/session.rs` + `lib.rs`):**
-  - `initialize_on_startup()` runs once in `app.connect_startup` (primary instance only); `mark_clean_shutdown()` runs in `app.connect_shutdown` and `quit_application()`.
+  - `ensure_initialized_on_startup()` runs lazily on the first Normal launch (pure `--private` launches never mutate `app_state.clean_exit` or `last_session`); `mark_clean_shutdown()` runs in `app.connect_shutdown` and `quit_application()` only when initialized.
   - Route external `GApplication::open` URLs via `session_coord.open_url_in_normal_window()` — never cache a single `primary_opener` that leaks closed windows.
   - Filter `is_recovery == true` tabs out of `save_normal_windows_snapshot()` via `workspace_without_recovery_tabs()`.
   - Never overwrite `sessions` while `recovery_pending` is `true`.

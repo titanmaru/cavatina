@@ -143,6 +143,97 @@ fn cancel_ceremony_if_current(
     }
 }
 
+/// Tracks the last committed top-frame URI for a WebView so security decisions
+/// (WebAuthn, permissions, history) never trust a provisional target before `LoadEvent::Committed`.
+#[derive(Clone, Default)]
+pub struct CommittedOriginState {
+    inner: Rc<RefCell<CommittedOriginInner>>,
+}
+
+#[derive(Default)]
+struct CommittedOriginInner {
+    committed_uri: Option<String>,
+    provisional: bool,
+}
+
+impl CommittedOriginState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_load_started(&self) {
+        self.inner.borrow_mut().provisional = true;
+    }
+
+    pub fn on_load_redirected(&self) {
+        self.inner.borrow_mut().provisional = true;
+    }
+
+    pub fn on_load_committed(&self, uri: &str) {
+        let mut st = self.inner.borrow_mut();
+        st.committed_uri = (!uri.is_empty()).then(|| uri.to_owned());
+        st.provisional = false;
+    }
+
+    /// Updates the committed URI only when not provisional and the origin is unchanged
+    /// (e.g. SPA `history.pushState` / hash navigation).
+    pub fn on_same_origin_uri_notify(&self, uri: &str) -> bool {
+        let mut st = self.inner.borrow_mut();
+        if st.provisional {
+            return false;
+        }
+        let Some(prev) = st.committed_uri.as_deref() else {
+            return false;
+        };
+        let prev_origin = url::Url::parse(prev)
+            .ok()
+            .map(|u| u.origin().ascii_serialization());
+        let next_origin = url::Url::parse(uri)
+            .ok()
+            .map(|u| u.origin().ascii_serialization());
+        if prev_origin.is_some() && prev_origin == next_origin {
+            st.committed_uri = Some(uri.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn authoritative_uri(&self, view_uri: Option<&str>) -> String {
+        let st = self.inner.borrow();
+        resolve_authoritative_uri(st.committed_uri.as_deref(), st.provisional, view_uri)
+    }
+}
+
+/// Resolves the authoritative top-frame URI for security decisions.
+///
+/// While a load is provisional, returns the last committed URI (or empty string if none).
+/// When not provisional, only accepts `view_uri` if it shares the exact origin of `committed_uri`.
+pub fn resolve_authoritative_uri(
+    committed_uri: Option<&str>,
+    provisional: bool,
+    view_uri: Option<&str>,
+) -> String {
+    if provisional {
+        return committed_uri.unwrap_or_default().to_owned();
+    }
+    if let Some(committed) = committed_uri.filter(|u| !u.is_empty()) {
+        if let Some(live) = view_uri.filter(|u| !u.is_empty()) {
+            let committed_origin = url::Url::parse(committed)
+                .ok()
+                .map(|u| u.origin().ascii_serialization());
+            let live_origin = url::Url::parse(live)
+                .ok()
+                .map(|u| u.origin().ascii_serialization());
+            if committed_origin.is_some() && committed_origin == live_origin {
+                return live.to_owned();
+            }
+        }
+        return committed.to_owned();
+    }
+    String::new()
+}
+
 /// Creates a `WebView` with Cavatina's hardened native Rust WebAuthn caBLEv2 bridge
 /// and adblock content filters attached, optionally bound to an ephemeral `NetworkSession`.
 pub fn create_webauthn_webview(
@@ -150,6 +241,7 @@ pub fn create_webauthn_webview(
     adblock: &AdblockManager,
     network_session: Option<&webkit6::NetworkSession>,
     is_private: bool,
+    committed_origin: &CommittedOriginState,
 ) -> webkit6::WebView {
     let ucm = webkit6::UserContentManager::new();
     adblock.attach(&ucm);
@@ -222,6 +314,7 @@ pub fn create_webauthn_webview(
     let webview_weak = webview.downgrade();
     let window_weak = parent_window.clone();
     let slot_for_msg = Rc::clone(&ceremony_slot);
+    let committed_for_msg = committed_origin.clone();
 
     ucm.connect_script_message_with_reply_received(
         Some(HANDLER_NAME),
@@ -259,7 +352,8 @@ pub fn create_webauthn_webview(
                 return true;
             }
 
-            let raw_uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+            let live_uri = view.uri().map(|u| u.to_string());
+            let raw_uri = committed_for_msg.authoritative_uri(live_uri.as_deref());
             let origin = match validate_origin(&raw_uri) {
                 Ok(origin) => origin,
                 Err(err) => {
@@ -712,5 +806,46 @@ mod tests {
         // Defend BRIDGE_TOKEN against Object.prototype.toJSON / String.prototype.toJSON exfiltration.
         assert!(!WEBAUTHN_SHIM_TEMPLATE.contains("token: BRIDGE_TOKEN"));
         assert!(WEBAUTHN_SHIM_TEMPLATE.contains("MAX_CLONE_DEPTH"));
+        assert!(WEBAUTHN_SHIM_TEMPLATE.contains("addEventListener(\"abort\""));
+    }
+
+    #[test]
+    fn resolve_authoritative_uri_blocks_provisional_and_cross_origin_spoofing() {
+        // Initial uncommitted load must return empty string.
+        assert_eq!(
+            resolve_authoritative_uri(None, true, Some("https://evil.example/")),
+            ""
+        );
+        assert_eq!(
+            resolve_authoritative_uri(None, false, Some("https://evil.example/")),
+            ""
+        );
+        // Provisional navigation keeps previous committed URI.
+        assert_eq!(
+            resolve_authoritative_uri(
+                Some("https://safe.example/page"),
+                true,
+                Some("https://github.com/login")
+            ),
+            "https://safe.example/page"
+        );
+        // Non-provisional same-origin SPA navigation accepts live URL.
+        assert_eq!(
+            resolve_authoritative_uri(
+                Some("https://github.com/a"),
+                false,
+                Some("https://github.com/b?tab=1")
+            ),
+            "https://github.com/b?tab=1"
+        );
+        // Non-provisional cross-origin live URL is rejected in favor of committed URI.
+        assert_eq!(
+            resolve_authoritative_uri(
+                Some("https://safe.example/a"),
+                false,
+                Some("https://evil.example/b")
+            ),
+            "https://safe.example/a"
+        );
     }
 }
